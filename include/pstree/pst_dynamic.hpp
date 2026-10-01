@@ -500,10 +500,25 @@ public:
         // The caller's own `sub` is never mutated - `vals` being `mutable` (predicate.hpp) is
         // for lazy comparison caches, not license to silently rewrite values the caller passed
         // in and might still hold a reference to.
+        // Every predicate's attribute must be a schema dimension, checked BEFORE any state is
+        // touched. An off-schema attribute can't be looked up in matchEvent()'s schema-indexed
+        // event array (it is simply absent there - event attributes outside the schema are
+        // dropped when that array is built), so a non-access predicate on one silently evaluated
+        // against "absent": a false match for `is null`, and a false NEGATIVE for every other
+        // operator even when the event carries the attribute. Previously only the chosen access
+        // predicate's attribute was validated.
+        for (const auto& pred : sub.predicates) {
+            if (dimensions_.find(pred.attr) == dimensions_.end()) {
+                throw std::invalid_argument(
+                    "pstree: subscription " + std::to_string(sub.id) +
+                    " references attribute '" + pred.attr + "' which is not in the schema");
+            }
+        }
+
         Subscription interned = sub;
         for (auto& pred : interned.predicates) {
             auto predDimIt = dimensions_.find(pred.attr);
-            if (predDimIt == dimensions_.end()) continue; // unknown dimension - rejected below if selected
+            if (predDimIt == dimensions_.end()) continue; // unreachable: validated above
             DimensionIndex& predDim = predDimIt->second;
             // Resolved from the SAME lookup already needed for interning/cardinality-tracking
             // below - no extra hashmap hit. See SubPredicate::attrIndex's own comment.

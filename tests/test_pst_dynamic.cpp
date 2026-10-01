@@ -421,20 +421,28 @@ void test_is_null_only_predicate_indexed() {
     require(pstd.matchEvent({}).empty(), "after delete, nothing should match");
 }
 
-// The same all-kIsNull shape, but on an attribute never declared in this PSTDynamic's own
-// schema at all - still correctly indexable, since presence/absence testing (unlike a real
-// value comparison) doesn't depend on the attribute being a known dimension (see
-// nullOnlySubsByTriggerAttr_'s own comment).
-void test_is_null_only_predicate_unknown_attribute() {
+// A predicate on an attribute that is not in the schema is rejected up front, for every
+// operator and in any position (not just as the access predicate). Previously a non-access
+// off-schema predicate was evaluated against "absent" even when the event carried the attribute:
+// `price = 50 and extra is null` falsely matched, `price = 50 and extra > 1` falsely missed.
+void test_off_schema_predicate_rejected() {
     std::vector<pstree::AttrSchema> schema = {{"price", pstree::ValueType::kInteger, 0}};
     pstree::PSTDynamic pstd(schema);
-    pstree::Subscription sub{41, {pstree::SubPredicate{"unscheduled_attr", pstree::CmpOp::kIsNull, {}}}};
-    pstd.insertSubscription(sub);
-
-    require(pstd.matchEvent({{"price", pstree::Value(std::int64_t{10})}}).size() == 1,
-            "unscheduled_attr absent should match, regardless of known-schema attributes present");
-    require(pstd.matchEvent({{"unscheduled_attr", pstree::Value(std::int64_t{1})}}).empty(),
-            "unscheduled_attr present should not match");
+    auto rejects = [&](std::uint64_t id, std::vector<pstree::SubPredicate> preds) {
+        pstree::Subscription sub{id, pstree::PredicateList(std::move(preds))};
+        try { pstd.insertSubscription(sub); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    require(rejects(41, {pstree::SubPredicate{"extra", pstree::CmpOp::kIsNull, {}}}),
+            "bare off-schema 'is null' should be rejected");
+    require(rejects(42, {pstree::SubPredicate{"price", pstree::CmpOp::kEq, {std::int64_t{50}}},
+                         pstree::SubPredicate{"extra", pstree::CmpOp::kIsNull, {}}}),
+            "non-access off-schema 'is null' should be rejected");
+    require(rejects(43, {pstree::SubPredicate{"price", pstree::CmpOp::kEq, {std::int64_t{50}}},
+                         pstree::SubPredicate{"extra", pstree::CmpOp::kGt, {std::int64_t{1}}}}),
+            "non-access off-schema comparison should be rejected");
+    require(pstd.matchEvent({{"price", pstree::Value(std::int64_t{50})}}).empty(),
+            "a rejected insert must leave nothing registered");
 }
 
 // Multiple kIsNull predicates in the same subscription ("X is null and Y is null") - only
@@ -855,7 +863,7 @@ int main() {
     test_ne_only_access_predicate_fallback();
     test_is_not_null_only_access_predicate();
     test_is_null_only_predicate_indexed();
-    test_is_null_only_predicate_unknown_attribute();
+    test_off_schema_predicate_rejected();
     test_is_null_only_predicate_multiple_attributes();
     test_is_null_with_indexable_predicate();
     test_reorganize_groups_preserves_correctness();
