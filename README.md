@@ -222,7 +222,11 @@ by the redesign; briefly, on the now-superseded original design:
   though: `InsertSubscription` detects that shape and routes it to a small side-list instead,
   keyed by one of the subscription's own attributes and checked directly against whichever event
   attributes are absent - see `PSTDynamic::nullOnlySubsByTriggerAttr_` and
-  `walkNullOnlySubscriptions` in `pst_dynamic.hpp`. `kIsNotNull` CAN be indexed normally (falls
+  `walkNullOnlySubscriptions` in `pst_dynamic.hpp`. Every predicate's attribute must be a schema dimension: `insertSubscription` rejects one
+  that isn't (up front, before touching any state), because `matchEvent` drops event attributes
+  outside the schema when it builds its indexed lookup array - a non-access predicate on one would
+  be evaluated against "absent" even when the event carries it (a false match for `is null`, a
+  false negative for everything else). This was only checked for the access predicate before. `kIsNotNull` CAN be indexed normally (falls
   back to "matches every leaf", which is exactly correct here, not just safe - see the code
   comment). A real, subtle bug found by extending the tests for this: a subscription's dimension
   signature must EXCLUDE any dimension used only via `kIsNull` - the signature's whole pruning
