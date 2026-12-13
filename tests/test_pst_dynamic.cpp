@@ -123,6 +123,60 @@ void test_select_acc_pred_matches_paper() {
 // fraction of its own domain than 2/2 is of narrow's, even though 4 > 2 in raw literal count.
 // Checked directly against selectAccPredIndex() (side-effect-free, doesn't require actually
 // inserting `sub`) rather than reaching into any other internal state.
+// Equality on a settled low-cardinality dimension (detail::isWeakEquality) ranks below a
+// two-sided range but above a one-sided one; on a high-cardinality dimension, or before enough
+// predicates have referenced the dimension, the paper's static ranking (kEq first) still holds.
+void test_select_acc_pred_demotes_low_cardinality_equality() {
+    using pstree::CmpOp;
+    pstree::PSTDynamic pstd({{"side", pstree::ValueType::kString},
+                             {"price", pstree::ValueType::kFloat},
+                             {"symbol", pstree::ValueType::kString}});
+    auto between = [](double lo) { return P("price", CmpOp::kBetween, {lo, lo + 1.0}); };
+
+    // Before any evidence: kEq on `side` still wins over the range.
+    pstree::Subscription early{1, {P("side", CmpOp::kEq, {std::string("B")}), between(10.0)}};
+    require(early.predicates[pstd.selectAccPredIndex(early)].attr == "side",
+            "with no evidence about side's domain, kEq keeps its static first rank");
+
+    // 20 subscriptions over a two-valued `side` and a wide `symbol` domain.
+    for (int i = 0; i < 20; ++i) {
+        pstd.insertSubscription({100 + static_cast<std::uint64_t>(i),
+                                 {P("side", CmpOp::kEq, {std::string(i % 2 ? "B" : "S")}),
+                                  P("symbol", CmpOp::kEq, {std::string("S" + std::to_string(i))}),
+                                  between(i * 10.0)}});
+    }
+
+    pstree::Subscription sideAndBetween{2, {P("side", CmpOp::kEq, {std::string("B")}), between(10.0)}};
+    require(sideAndBetween.predicates[pstd.selectAccPredIndex(sideAndBetween)].attr == "price",
+            "kEq on a settled two-valued dimension must lose to a two-sided range");
+
+    pstree::Subscription sideAndGt{3, {P("side", CmpOp::kEq, {std::string("B")}),
+                                       P("price", CmpOp::kGt, {10.0})}};
+    require(sideAndGt.predicates[pstd.selectAccPredIndex(sideAndGt)].attr == "side",
+            "weak kEq still beats a one-sided range (which may match nearly every event)");
+
+    pstree::Subscription symbolAndBetween{4, {P("symbol", CmpOp::kEq, {std::string("S3")}), between(10.0)}};
+    require(symbolAndBetween.predicates[pstd.selectAccPredIndex(symbolAndBetween)].attr == "symbol",
+            "kEq on a high-cardinality dimension keeps its first rank");
+
+    pstree::Subscription sideElemOf{5, {P("side", CmpOp::kElemOf, {std::string("B"), std::string("S")}),
+                                        between(10.0)}};
+    require(sideElemOf.predicates[pstd.selectAccPredIndex(sideElemOf)].attr == "price",
+            "kElemOf covering the whole settled low-cardinality domain is weak too");
+
+    // Indexing choice only - matching is unaffected (both access-predicate shapes coexist now).
+    pstd.insertSubscription(sideAndBetween);
+    pstd.insertSubscription(sideAndGt);
+    pstree::Event e = {{"side", pstree::Value(std::string("B"))}, {"price", pstree::Value(10.5)}};
+    auto m = pstd.matchEvent(e);
+    require(std::count(m.begin(), m.end(), 2u) == 1 && std::count(m.begin(), m.end(), 3u) == 1,
+            "both subscriptions still match their event exactly once");
+    pstree::Event other = {{"side", pstree::Value(std::string("S"))}, {"price", pstree::Value(10.5)}};
+    m = pstd.matchEvent(other);
+    require(std::count(m.begin(), m.end(), 2u) == 0 && std::count(m.begin(), m.end(), 3u) == 0,
+            "the non-indexed side predicate is still enforced");
+}
+
 void test_select_acc_pred_prefers_higher_cardinality_dimension() {
     using pstree::CmpOp;
     std::vector<pstree::AttrSchema> schema = {
@@ -904,6 +958,7 @@ int main() {
     test_match_subscription_indexed_agrees_with_name_based();
     test_match_subscription_indexed_skipping_access_predicate();
     test_repeated_event_attribute_last_occurrence_wins();
+    test_select_acc_pred_demotes_low_cardinality_equality();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed\n";

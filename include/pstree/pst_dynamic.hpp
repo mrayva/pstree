@@ -33,6 +33,11 @@
 //     (nats_sidecar's K=4000-32000 exchange/symbol set-membership benchmark) at 70-135x
 //     higher search throughput. `kBetween`'s own numeric-range width tie-break is untouched -
 //     no comparable bug found there, not touched.
+//   - Across tiers, one exception to the static ranking: kEq/kElemOf on a dimension whose
+//     observed values are few enough that the literal(s) cover at least half of them (after
+//     at least 16 predicates referenced it) rank just below kBetween, above the one-sided
+//     ranges - see detail::isWeakEquality for the measured case (a two-valued `side`
+//     attribute) and why the evidence threshold is needed.
 //   - Because of the above, SelectAccPred is NO LONGER a pure, time-invariant function of the
 //     subscription alone - `observedValues` grows as more subscriptions are inserted, so the
 //     SAME subscription could select a different access predicate depending on insertion
@@ -314,6 +319,29 @@ inline bool accessPredicateProvenExactlyByTreeMembership(CmpOp op) {
 // gives almost no partitioning at scale) and the measured fix (70-135x higher search
 // throughput on a real downstream benchmark once corrected). `domainCardinality` is ignored
 // for every other operator, including kBetween's own separate numeric-range width tie-break.
+// Equality on a low-cardinality dimension is a poor access predicate despite ranking first:
+// `side = "B"` on a two-valued `side` puts every such subscription in one of two buckets, so
+// every event with that value makes ALL of them candidates for the full check - measured at
+// ~6.5us/event on a 3000-subscription mixed workload where `price between ... and side = ...`
+// subscriptions all indexed on `side`. kEq/kElemOf count as weak once the literal(s) cover at
+// least kWeakEqualityFraction of the dimension's observed values - but only after at least
+// kMinRefsForCardinality predicates have referenced the dimension, since the first few
+// subscriptions on ANY dimension (even `symbol`, ~12,000 values) see a tiny observed
+// cardinality, and the access predicate chosen at insert time is never revisited.
+// selectAccPredIndex ranks a weak equality just after kBetween: a two-sided range is usually
+// narrow, while a one-sided range (`price > 10`) can match nearly every event, so weak
+// equality still beats those. Only which predicate gets indexed changes - never what matches.
+inline constexpr double kWeakEqualityFraction = 0.5;
+inline constexpr std::size_t kMinRefsForCardinality = 16;
+
+inline bool isWeakEquality(const SubPredicate& p, std::size_t domainCardinality,
+                           std::size_t predicateRefs) {
+    if (p.op != CmpOp::kEq && p.op != CmpOp::kElemOf) return false;
+    if (predicateRefs < kMinRefsForCardinality || domainCardinality == 0) return false;
+    return static_cast<double>(p.vals.size()) / static_cast<double>(domainCardinality) >=
+           kWeakEqualityFraction;
+}
+
 inline double widthTieBreak(const SubPredicate& p, std::size_t domainCardinality) {
     switch (p.op) {
         case CmpOp::kBetween:
@@ -435,10 +463,20 @@ public:
             auto it = dimensions_.find(p.attr);
             return it == dimensions_.end() ? 0 : it->second.observedValues.size();
         };
+        // opRank, except a weak equality (detail::isWeakEquality) ranks between kBetween (2)
+        // and the one-sided ranges (3).
+        auto rankOf = [&](const SubPredicate& p) -> double {
+            auto it = dimensions_.find(p.attr);
+            if (it != dimensions_.end() &&
+                detail::isWeakEquality(p, it->second.observedValues.size(), it->second.predicateRefs)) {
+                return 2.5;
+            }
+            return static_cast<double>(detail::opRank(p.op));
+        };
         std::size_t best = 0;
         for (std::size_t i = 1; i < sub.predicates.size(); ++i) {
-            int rankBest = detail::opRank(sub.predicates[best].op);
-            int rankI = detail::opRank(sub.predicates[i].op);
+            double rankBest = rankOf(sub.predicates[best]);
+            double rankI = rankOf(sub.predicates[i]);
             bool better = rankI < rankBest ||
                 (rankI == rankBest &&
                  detail::widthTieBreak(sub.predicates[i], cardinalityFor(sub.predicates[i])) <
@@ -568,6 +606,7 @@ public:
             // predicate. Without this, a dimension nothing has ever been indexed ON would never
             // accumulate the evidence needed to eventually win a tie-break against a
             // narrower-but-lower-cardinality one.
+            ++predDim.predicateRefs;
             for (const auto& v : pred.vals) {
                 predDim.observedValues.insert(detail::encodeValue(v, predDim.schema));
             }
@@ -874,6 +913,11 @@ private:
         // and real attribute domains are finite in practice (same assumption the rest of this
         // codebase already makes about domains being bounded).
         std::unordered_set<ElementKey, ElementKey::Hasher> observedValues;
+        // Predicates ever inserted on this dimension (any operator, chosen as access predicate
+        // or not) - lifetime count, like observedValues. The evidence threshold for trusting a
+        // SMALL observedValues as "this domain really is small" (see detail::isWeakEquality):
+        // the first few subscriptions on any dimension see a tiny cardinality regardless.
+        std::size_t predicateRefs = 0;
     };
 
     // Subscription storage, paired with the access-predicate index InsertSubscription chose for
