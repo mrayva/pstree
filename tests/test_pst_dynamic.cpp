@@ -94,6 +94,70 @@ void test_repeated_event_attribute_last_occurrence_wins() {
     require(pstd.matchEventCount(earlier_only) == 0, "matchEventCount agrees with matchEvent");
 }
 
+// The string intern table and observedValues track the subscriptions currently stored: churn
+// through ever-new literals (per-order ids, say) must not grow them without bound, a rejected
+// insert must not leave references behind, and a freed id must never come to match anything.
+void test_intern_and_observed_values_shrink_on_delete() {
+    using pstree::CmpOp;
+    pstree::PSTDynamic pstd({{"order", pstree::ValueType::kString},
+                             {"price", pstree::ValueType::kFloat},
+                             {"flag", pstree::ValueType::kString}});
+    auto str = [](const std::string& x) { return pstree::Value(x); };
+
+    pstd.insertSubscription({1, {P("order", CmpOp::kEq, {str("keep")})}});
+    for (int round = 0; round < 3; ++round) {
+        for (std::uint64_t i = 0; i < 200; ++i) {
+            std::string id = "o" + std::to_string(round) + "_" + std::to_string(i);
+            pstd.insertSubscription({100 + i, {P("order", CmpOp::kElemOf, {str(id), str("shared")}),
+                                               P("price", CmpOp::kGt, {static_cast<double>(i)})}});
+        }
+        require(pstd.internedStringCount("order") == 202, "churn: 200 unique + shared + keep while stored");
+        for (std::uint64_t i = 0; i < 200; ++i) pstd.deleteSubscription(100 + i);
+        require(pstd.internedStringCount("order") == 1, "churn: only 'keep' stays interned after delete");
+        require(pstd.observedValueCount("order") == 1, "churn: only 'keep' stays observed after delete");
+        require(pstd.observedValueCount("price") == 0, "churn: numeric observed values drop too");
+    }
+
+    // A freed string's id is never reused: re-inserting a different string, then matching an
+    // event carrying the freed one, must not match.
+    pstd.insertSubscription({2, {P("order", CmpOp::kEq, {str("fresh")})}});
+    pstree::Event stale = {{"order", str("o0_5")}};
+    require(pstd.matchEvent(stale).empty(), "freed string matches nothing");
+    pstree::Event fresh = {{"order", str("fresh")}};
+    auto m = pstd.matchEvent(fresh);
+    require(m.size() == 1 && m[0] == 2, "re-interned string still matches its own subscription");
+    pstree::Event keep = {{"order", str("keep")}};
+    m = pstd.matchEvent(keep);
+    require(m.size() == 1 && m[0] == 1, "surviving subscription unaffected by churn");
+
+    // Rejected inserts leave no references: the first predicate's string would be interned
+    // before the second one fails validation, if validation came after interning.
+    std::size_t before = pstd.internedStringCount("order");
+    bool threw = false;
+    try {
+        pstd.insertSubscription({3, {P("order", CmpOp::kEq, {str("rejected1")}),
+                                     P("flag", CmpOp::kGt, {str("x")})}});
+    } catch (const std::invalid_argument&) { threw = true; }
+    require(threw, "ordering predicate on a string attribute rejected");
+    threw = false;
+    try {
+        pstd.insertSubscription({4, {P("order", CmpOp::kEq, {str("rejected2")}),
+                                     P("flag", CmpOp::kEq, {pstree::Value(std::int64_t{7})})}});
+    } catch (const std::invalid_argument&) { threw = true; }
+    require(threw, "non-string literal on a string attribute rejected as invalid_argument");
+    require(pstd.internedStringCount("order") == before, "rejected inserts intern nothing");
+    require(pstd.internedStringCount("flag") == 0, "rejected inserts intern nothing (2nd attr)");
+
+    // Null-only subscriptions (side-list path) release their references too.
+    pstd.insertSubscription({5, {P("flag", CmpOp::kIsNull, {})}});
+    pstd.deleteSubscription(5);
+    pstd.insertSubscription({6, {P("flag", CmpOp::kEq, {str("y")}), P("order", CmpOp::kIsNull, {})}});
+    require(pstd.internedStringCount("flag") == 1, "flag literal interned while stored");
+    pstd.deleteSubscription(6);
+    require(pstd.internedStringCount("flag") == 0 && pstd.observedValueCount("flag") == 0,
+            "flag literal released on delete");
+}
+
 void test_select_acc_pred_matches_paper() {
     pstree::PSTDynamic pstd(fig3Schema());
     auto subs = fig3Subscriptions();
@@ -959,6 +1023,7 @@ int main() {
     test_match_subscription_indexed_skipping_access_predicate();
     test_repeated_event_attribute_last_occurrence_wins();
     test_select_acc_pred_demotes_low_cardinality_equality();
+    test_intern_and_observed_values_shrink_on_delete();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed\n";

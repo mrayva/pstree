@@ -140,18 +140,48 @@ public:
     // starting at 0, monotonically increasing - see internForInsert).
     static constexpr std::int64_t kSentinel = std::numeric_limits<std::int64_t>::min();
 
+    // Takes one reference on `s` (allocating an id on first use); each call must be paired with
+    // one release() of the returned id - PSTDynamic does this per predicate value of every
+    // stored subscription, so a string stays interned exactly as long as some stored
+    // subscription references it.
     std::int64_t internForInsert(std::string_view s) {
-        if (auto it = ids_.find(s); it != ids_.end()) return it->second;
-        std::int64_t id = static_cast<std::int64_t>(ids_.size());
-        auto [it, inserted] = ids_.emplace(std::string(s), id);
+        if (auto it = ids_.find(s); it != ids_.end()) {
+            ++it->second.refs;
+            return it->second.id;
+        }
+        std::int64_t id = nextId_++;
+        auto [it, inserted] = ids_.emplace(std::string(s), Entry{id, 1});
         (void)inserted;
-        return it->second;
+        try {
+            byId_.emplace(id, &*it);
+        } catch (...) {
+            ids_.erase(it);
+            throw;
+        }
+        return id;
+    }
+
+    // Drops one reference; the string is forgotten once none remain. Its id is never handed out
+    // again (ids come from a counter, not the table size), so an id some caller still holds
+    // can never come to mean a different string - it simply matches nothing.
+    void release(std::int64_t id) {
+        auto byIt = byId_.find(id);
+        if (byIt == byId_.end()) {
+            throw std::logic_error("pstree: releasing an unknown interned string id - insert/delete bookkeeping bug");
+        }
+        if (--byIt->second->second.refs == 0) {
+            ids_.erase(byIt->second->first);
+            byId_.erase(byIt);
+        }
     }
 
     std::int64_t lookupForSearch(std::string_view s) const {
         auto it = ids_.find(s);
-        return it != ids_.end() ? it->second : kSentinel;
+        return it != ids_.end() ? it->second.id : kSentinel;
     }
+
+    // Distinct strings currently interned.
+    std::size_t size() const noexcept { return ids_.size(); }
 
 private:
     // Heterogeneous lookup (std::string key, std::string_view probe) - same
@@ -166,7 +196,15 @@ private:
             return std::hash<std::string_view>{}(sv);
         }
     };
-    std::unordered_map<std::string, std::int64_t, TransparentStringHash, std::equal_to<>> ids_;
+    struct Entry {
+        std::int64_t id;
+        std::size_t refs;
+    };
+    using Map = std::unordered_map<std::string, Entry, TransparentStringHash, std::equal_to<>>;
+    Map ids_;
+    // id -> its ids_ element (node-based map: element pointers survive rehashing).
+    std::unordered_map<std::int64_t, Map::value_type*> byId_;
+    std::int64_t nextId_ = 0;
 };
 
 struct AttrSchema {
@@ -551,65 +589,74 @@ public:
         // against "absent": a false match for `is null`, and a false NEGATIVE for every other
         // operator even when the event carries the attribute. Previously only the chosen access
         // predicate's attribute was validated.
+        //
+        // Everything that can reject the subscription is checked in this loop, before the one
+        // below takes any reference (string interning, observedValues) - so a rejected insert
+        // never leaves a reference behind that no delete will ever release.
+        if (sub.predicates.empty()) {
+            throw std::invalid_argument("pstree: subscription " + std::to_string(sub.id) + " has no predicates");
+        }
         for (const auto& pred : sub.predicates) {
-            if (dimensions_.find(pred.attr) == dimensions_.end()) {
+            auto dimIt = dimensions_.find(pred.attr);
+            if (dimIt == dimensions_.end()) {
                 throw std::invalid_argument(
                     "pstree: subscription " + std::to_string(sub.id) +
                     " references attribute '" + pred.attr + "' which is not in the schema");
             }
+            if (dimIt->second.schema.type != ValueType::kString) continue;
+            // Ordering predicates against a string-typed dimension have no valid meaning under
+            // interning (interned ids are NOT order-preserving w.r.t. the original strings - see
+            // StringInternTable's own comment) - checked for EVERY predicate, not just whichever
+            // one selectAccPredIndex later chooses, since non-access predicates get interned
+            // too and go through predicate.hpp's full-verification path, which would otherwise
+            // silently compare wrong (non-order-preserving) integers instead of the strings.
+            switch (pred.op) {
+                case CmpOp::kLt:
+                case CmpOp::kLe:
+                case CmpOp::kGt:
+                case CmpOp::kGe:
+                case CmpOp::kBetween:
+                    throw std::invalid_argument(
+                        "pstree: subscription " + std::to_string(sub.id) +
+                        " has an ordering predicate (</<=/>/>=/between) on string-typed "
+                        "attribute '" + pred.attr + "', which interned string ids do not "
+                        "support");
+                default:
+                    break;
+            }
+            for (const auto& v : pred.vals) {
+                if (!std::holds_alternative<std::string>(v)) {
+                    throw std::invalid_argument(
+                        "pstree: subscription " + std::to_string(sub.id) + " compares string-typed attribute '" +
+                        pred.attr + "' against a non-string value");
+                }
+            }
         }
 
         Subscription interned = sub;
+        // Predicates of `interned` whose references (takePredicateRefs) are held - released
+        // again if anything below throws before the subscription is stored.
+        std::size_t refsTaken = 0;
+        auto releaseTaken = [&]() noexcept {
+            for (std::size_t i = 0; i < refsTaken; ++i) {
+                releasePredicateRefs(interned.predicates[i]);
+            }
+        };
+        try {
         for (auto& pred : interned.predicates) {
-            auto predDimIt = dimensions_.find(pred.attr);
-            if (predDimIt == dimensions_.end()) continue; // unreachable: validated above
-            DimensionIndex& predDim = predDimIt->second;
+            DimensionIndex& predDim = dimensions_.at(pred.attr); // validated above
             // Resolved from the SAME lookup already needed for interning/cardinality-tracking
             // below - no extra hashmap hit. See SubPredicate::attrIndex's own comment.
             pred.attrIndex = static_cast<std::uint8_t>(predDim.index);
-            if (predDim.schema.type == ValueType::kString) {
-                // Ordering predicates against a string-typed dimension have no valid meaning
-                // under interning (interned ids are NOT order-preserving w.r.t. the original
-                // strings - see StringInternTable's own comment) - checked for EVERY predicate
-                // here, not just whichever one selectAccPredIndex later chooses, since a
-                // subscription's non-access predicates get interned too and go through
-                // predicate.hpp's full-verification path, which would otherwise silently compare
-                // wrong (non-order-preserving) integers instead of the original strings. Checked
-                // before this predicate's own values are touched below, and before any state
-                // mutation elsewhere in this function - a caller catching this exception (the
-                // same std::invalid_argument every other insertSubscription rejection already
-                // throws) sees a clean "not inserted," never a half-registered subscription.
-                switch (pred.op) {
-                    case CmpOp::kLt:
-                    case CmpOp::kLe:
-                    case CmpOp::kGt:
-                    case CmpOp::kGe:
-                    case CmpOp::kBetween:
-                        throw std::invalid_argument(
-                            "pstree: subscription " + std::to_string(sub.id) +
-                            " has an ordering predicate (</<=/>/>=/between) on string-typed "
-                            "attribute '" + pred.attr + "', which interned string ids do not "
-                            "support");
-                    default:
-                        break;
-                }
-                for (auto& v : pred.vals) {
-                    v = Value(predDim.schema.stringIntern->internForInsert(std::get<std::string>(v)));
-                }
-            }
-            // Feed every predicate's own (now-interned) literal values into its dimension's
-            // observed-cardinality tracker BEFORE selecting this subscription's own access
-            // predicate (see DimensionIndex::observedValues and selectAccPredIndex's own
-            // comment) - including predicates that DON'T end up chosen as the access predicate,
-            // so a wide-domain dimension's true cardinality becomes visible even from
-            // subscriptions that (correctly) keep preferring some other, still-more-selective
-            // predicate. Without this, a dimension nothing has ever been indexed ON would never
-            // accumulate the evidence needed to eventually win a tie-break against a
-            // narrower-but-lower-cardinality one.
-            ++predDim.predicateRefs;
-            for (const auto& v : pred.vals) {
-                predDim.observedValues.insert(detail::encodeValue(v, predDim.schema));
-            }
+            // Interns string literals and feeds every predicate's own (now-interned) literal
+            // values into its dimension's observed-cardinality tracker BEFORE selecting this
+            // subscription's own access predicate (see DimensionIndex::observedValues and
+            // selectAccPredIndex's own comment) - including predicates that DON'T end up chosen
+            // as the access predicate, so a wide-domain dimension's true cardinality becomes
+            // visible even from subscriptions that (correctly) keep preferring some other,
+            // still-more-selective predicate.
+            takePredicateRefs(predDim, pred);
+            ++refsTaken;
 
             // Builds this predicate's comparison cache NOW, single-threaded, before this
             // subscription is ever reachable by a concurrent matchEvent() call (the
@@ -621,6 +668,10 @@ public:
             // subscription's eventual access predicate - matchValue's own full-verification
             // path evaluates every OTHER predicate too.
             ensurePredicateCachedForInsert(pred);
+        }
+        } catch (...) {
+            releaseTaken();
+            throw;
         }
 
         // A subscription whose EVERY predicate is kIsNull has no predicate any dimension's
@@ -638,10 +689,22 @@ public:
         bool allIsNull = !interned.predicates.empty() &&
             std::all_of(interned.predicates.begin(), interned.predicates.end(),
                         [](const SubPredicate& p) { return p.op == CmpOp::kIsNull; });
+        std::size_t accIdx = 0;
+        try {
+            if (allIsNull) {
+                subscriptions_.emplace(sub.id, StoredSubscription{interned, /*accIdx=*/0,
+                                                                  /*accIdxSkippable=*/false, /*isNullOnly=*/true});
+            } else {
+                accIdx = selectAccPredIndex(interned);
+            }
+        } catch (...) {
+            releaseTaken();
+            throw;
+        }
+        // From here on the references belong to the stored subscription; deleteSubscription
+        // releases them.
         if (allIsNull) {
-            auto [subIt, subInserted] = subscriptions_.emplace(
-                sub.id, StoredSubscription{std::move(interned), /*accIdx=*/0,
-                                            /*accIdxSkippable=*/false, /*isNullOnly=*/true});
+            auto subIt = subscriptions_.find(sub.id);
             const StoredSubscription* subPtr = &subIt->second;
             const std::string& triggerAttr = subPtr->sub.predicates[0].attr;
             nullOnlySubsByTriggerAttr_[triggerAttr].push_back(subPtr);
@@ -649,12 +712,7 @@ public:
             return;
         }
 
-        std::size_t accIdx = selectAccPredIndex(interned);
         const SubPredicate& chosenAccPred = interned.predicates.at(accIdx);
-        const std::string& accAttr = chosenAccPred.attr;
-        if (dimensions_.find(accAttr) == dimensions_.end()) {
-            throw std::invalid_argument("pstree: unknown dimension '" + accAttr + "'");
-        }
         bool accIdxSkippable = detail::accessPredicateProvenExactlyByTreeMembership(chosenAccPred.op);
         std::vector<std::string> subDims = detail::dimSigDimensions(interned);
 
@@ -788,6 +846,7 @@ public:
             bucket.erase(entryIt);
             if (bucket.empty()) nullOnlySubsByTriggerAttr_.erase(bucketIt);
             --nullOnlySubCount_;
+            for (const auto& pred : subIt->second.sub.predicates) releasePredicateRefs(pred);
             subscriptions_.erase(subIt);
             return;
         }
@@ -842,7 +901,19 @@ public:
             dim.tree.reclaim(p);
         }
 
+        for (const auto& pred : sub.predicates) releasePredicateRefs(pred);
         subscriptions_.erase(subIt);
+    }
+
+    // Live-state sizes, for tests and memory diagnostics: distinct strings interned for
+    // `attr` (0 for non-string attributes) and distinct literal values referenced on it by
+    // stored subscriptions. Both drop back as subscriptions are deleted.
+    std::size_t internedStringCount(const std::string& attr) const {
+        const auto& dim = dimensions_.at(attr);
+        return dim.schema.stringIntern ? dim.schema.stringIntern->size() : 0;
+    }
+    std::size_t observedValueCount(const std::string& attr) const {
+        return dimensions_.at(attr).observedValues.size();
     }
 
 private:
@@ -904,21 +975,64 @@ private:
         // signature from these instead of re-hashing attribute names per event (per leaf, before).
         std::uint64_t nameHash = 0;
         PSTree tree;
-        // Distinct literal values ever referenced by ANY predicate on this dimension, across
-        // every subscription ever inserted (see insertSubscription's own comment for why - not
-        // just chosen access predicates) - used by selectAccPredIndex to normalize the
+        // Distinct literal values referenced by ANY predicate (not just chosen access
+        // predicates - see insertSubscription) of the subscriptions currently stored, each with
+        // the number of references to it - used by selectAccPredIndex to normalize the
         // kElemOf/kNotElemOf width tie-break by real domain cardinality instead of raw list
-        // width alone. Grows monotonically, never cleared on delete: "how diverse has this
-        // dimension's real data ever looked" is a lifetime signal, not a live-population count,
-        // and real attribute domains are finite in practice (same assumption the rest of this
-        // codebase already makes about domains being bounded).
-        std::unordered_set<ElementKey, ElementKey::Hasher> observedValues;
-        // Predicates ever inserted on this dimension (any operator, chosen as access predicate
-        // or not) - lifetime count, like observedValues. The evidence threshold for trusting a
-        // SMALL observedValues as "this domain really is small" (see detail::isWeakEquality):
-        // the first few subscriptions on any dimension see a tiny cardinality regardless.
+        // width alone. Reference-counted rather than lifetime: a lifetime set grew without bound
+        // under churn of ever-new literals (e.g. per-order ids), and tracking the live
+        // population is what the selection heuristic needs anyway.
+        std::unordered_map<ElementKey, std::uint32_t, ElementKey::Hasher> observedValues;
+        // Predicates on this dimension (any operator, chosen as access predicate or not) of the
+        // subscriptions currently stored. The evidence threshold for trusting a SMALL
+        // observedValues as "this domain really is small" (see detail::isWeakEquality): the
+        // first few subscriptions on any dimension see a tiny cardinality regardless.
         std::size_t predicateRefs = 0;
     };
+
+    // Per predicate value of a stored subscription: one interned-string reference (string
+    // dimensions; rewrites `pred.vals` to the ids) and one observedValues count, plus one
+    // predicateRefs. All-or-nothing: on an exception nothing taken by this call stays taken.
+    // releasePredicateRefs undoes exactly this, given the same (interned) predicate.
+    void takePredicateRefs(DimensionIndex& dim, SubPredicate& pred) {
+        std::size_t interned = 0;
+        std::size_t counted = 0;
+        try {
+            if (dim.schema.type == ValueType::kString) {
+                for (auto& v : pred.vals) {
+                    v = Value(dim.schema.stringIntern->internForInsert(std::get<std::string>(v)));
+                    ++interned;
+                }
+            }
+            for (const auto& v : pred.vals) {
+                ++dim.observedValues[detail::encodeValue(v, dim.schema)];
+                ++counted;
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < counted; ++i) dropObserved(dim, pred.vals[i]);
+            for (std::size_t i = 0; i < interned; ++i) {
+                dim.schema.stringIntern->release(std::get<std::int64_t>(pred.vals[i]));
+            }
+            throw;
+        }
+        ++dim.predicateRefs;
+    }
+
+    void releasePredicateRefs(const SubPredicate& pred) noexcept {
+        DimensionIndex& dim = dimensions_.find(pred.attr)->second;
+        --dim.predicateRefs;
+        for (const auto& v : pred.vals) {
+            dropObserved(dim, v);
+            if (dim.schema.type == ValueType::kString) {
+                dim.schema.stringIntern->release(std::get<std::int64_t>(v));
+            }
+        }
+    }
+
+    static void dropObserved(DimensionIndex& dim, const Value& v) noexcept {
+        auto it = dim.observedValues.find(detail::encodeValue(v, dim.schema));
+        if (it != dim.observedValues.end() && --it->second == 0) dim.observedValues.erase(it);
+    }
 
     // Subscription storage, paired with the access-predicate index InsertSubscription chose for
     // it - see selectAccPredIndex's own comment for why this must be computed once and
