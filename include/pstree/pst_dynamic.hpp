@@ -71,6 +71,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -403,8 +404,13 @@ public:
             if (s.type == ValueType::kString && !s.stringIntern) {
                 s.stringIntern = std::make_shared<StringInternTable>();
             }
-            dimensions_.try_emplace(name, std::move(s), i);
+            auto [it, inserted] = dimensions_.try_emplace(name, std::move(s), i);
+            it->second.nameHash = DimSig::hashDim(it->first);
         }
+        // Ordinal -> dimension, for the match path's schema-order walk (scanCandidates). Filled
+        // after every emplace: unordered_map never moves its elements, so these stay valid.
+        dimsByIndex_.assign(dimensions_.size(), nullptr);
+        for (const auto& [name, dim] : dimensions_) dimsByIndex_[dim.index] = &dim;
     }
 
     // Section 2.3's static heuristic (operator-tier ranking), plus an observed-cardinality
@@ -672,10 +678,10 @@ public:
     // idUpperBound (an upper bound only - some candidates fail their predicate check, never
     // undershoots) so it never reallocates mid-scan.
     std::vector<std::uint64_t> matchEvent(const Event& event) const {
-        Event internedEvent;
-        std::array<const Value*, kMaxSchemaAttrs> indexedStorage{};
+        InternedValues internedVals;
+        std::array<const Value*, kMaxSchemaAttrs> indexedStorage; // scanCandidates initializes the used prefix
         std::span<const Value*> indexed;
-        CandidateScan scan = scanCandidates(event, internedEvent, indexedStorage, indexed);
+        CandidateScan scan = scanCandidates(event, internedVals, indexedStorage, indexed);
 
         std::vector<std::uint64_t> matchingSubs;
         matchingSubs.reserve(scan.idUpperBound + nullOnlySubCount_);
@@ -697,10 +703,10 @@ public:
     // for the simplest such caller.
     template <typename Visit>
     void matchEventEach(const Event& event, Visit&& visit) const {
-        Event internedEvent;
-        std::array<const Value*, kMaxSchemaAttrs> indexedStorage{};
+        InternedValues internedVals;
+        std::array<const Value*, kMaxSchemaAttrs> indexedStorage; // scanCandidates initializes the used prefix
         std::span<const Value*> indexed;
-        CandidateScan scan = scanCandidates(event, internedEvent, indexedStorage, indexed);
+        CandidateScan scan = scanCandidates(event, internedVals, indexedStorage, indexed);
         walkCandidates(scan, indexed, visit);
         walkNullOnlySubscriptions(event, visit);
     }
@@ -855,6 +861,9 @@ private:
         // plain array indexed by this value (see that function's own comment) instead of every
         // predicate-vs-candidate check doing a name-based lookup.
         std::size_t index;
+        // DimSig::hashDim(name), computed once here - the match path builds every event's
+        // signature from these instead of re-hashing attribute names per event (per leaf, before).
+        std::uint64_t nameHash = 0;
         PSTree tree;
         // Distinct literal values ever referenced by ANY predicate on this dimension, across
         // every subscription ever inserted (see insertSubscription's own comment for why - not
@@ -913,6 +922,28 @@ private:
     // into the live tree's own group storage (matching what candidateGroups already held inline
     // in matchEvent() before this refactor) - valid only for the lifetime of the matchEvent*
     // call that produced it, same as before.
+    // Interned string values for one match call: at most one per schema dimension, constructed
+    // only for the string attributes an event actually has. Raw storage on purpose - a
+    // std::array<Value, kMaxSchemaAttrs> constructed and destroyed every Value on every event
+    // (with the zero-fill it implies), which profiled as a large share of a cheap event's cost.
+    class InternedValues {
+    public:
+        InternedValues() noexcept {}
+        InternedValues(const InternedValues&) = delete;
+        InternedValues& operator=(const InternedValues&) = delete;
+        ~InternedValues() {
+            for (std::size_t i = 0; i < count_; ++i) slot(i)->~Value();
+        }
+        const Value* emplace(std::int64_t internedId) {
+            return ::new (static_cast<void*>(slot(count_++))) Value(internedId);
+        }
+
+    private:
+        Value* slot(std::size_t i) { return reinterpret_cast<Value*>(storage_ + i * sizeof(Value)); }
+        alignas(Value) unsigned char storage_[kMaxSchemaAttrs * sizeof(Value)];
+        std::size_t count_ = 0;
+    };
+
     struct CandidateScan {
         std::vector<const std::vector<GroupEntry>*> candidateGroups;
         std::size_t idUpperBound = 0;
@@ -932,78 +963,107 @@ private:
     // existing test suite immediately, before being committed - see git history). Keeping all
     // three as the CALLER's own locals, passed in by reference, is what keeps their lifetimes
     // tied to the caller's own stack frame instead of this one.
-    CandidateScan scanCandidates(const Event& event, Event& internedEvent,
+    CandidateScan scanCandidates(const Event& event,
+                                  InternedValues& internedVals,
                                   std::array<const Value*, kMaxSchemaAttrs>& indexedStorage,
                                   std::span<const Value*>& indexed) const {
-        // Interned copy of the whole event, built ONCE here - every string-typed attribute's
-        // value gets replaced by its interned int64_t id (via lookupForSearch: read-only, a
+        // Pass 0 - resolve the event against the schema, once per event attribute:
+        // indexed[i] is the Value for the attribute with ordinal i (DimensionIndex::index), or
+        // nullptr if the event lacks it - see matchSubscriptionIndexed's own comment in
+        // predicate.hpp for why this replaces a per-(predicate, candidate) name scan.
+        // String-typed values are replaced by their interned id (lookupForSearch: read-only, a
         // value no subscription ever referenced maps to StringInternTable::kSentinel rather
-        // than allocating - see that class's own comment). Used for BOTH the per-dimension
-        // PS-Tree lookup below AND matchSubscription()'s own full-verification re-lookup of
-        // this same event's values (via findAttr, once per predicate) - interning here, once
-        // per event attribute, instead of leaving matchSubscription to repeatedly compare a raw
-        // std::string against however many candidate subscriptions' own predicates reference it,
-        // is what actually makes the full-verification path fast too, not just the one
-        // predicate PS-Tree itself indexes - see insertSubscription's own comment for the other
-        // half of this (why the STORED subscription needs its OTHER predicates interned too,
-        // not just its access predicate).
+        // than allocating - see that class's own comment), written into `internedVals[i]`;
+        // every other type points straight at the caller's own event value. Used for BOTH the
+        // per-dimension PS-Tree lookup below AND the full-verification re-check of candidate
+        // subscriptions - see insertSubscription's own comment for why the STORED subscription
+        // has every predicate interned too.
         //
-        // `indexed` is built in the SAME pass, for the same "pay once per event attribute,
-        // amortize across every candidate subscription" reason: indexed[i] is the Value for
-        // whichever event attribute has ordinal `i` (DimensionIndex::index), or nullptr if
-        // this event doesn't have that attribute at all - see matchSubscriptionIndexed's own
-        // comment in predicate.hpp for why this replaces findAttr()'s per-(predicate,
-        // candidate) name scan with an O(1) array read. Local to this call, never shared
-        // across matchEvent() invocations or threads - see StringInternTable's own comment for
-        // why a shared mutable scratch buffer here would reintroduce the exact class of race
-        // just fixed (found via `perf`, 2026-08-30: real, comparable in size to std::variant's
-        // own dispatch overhead at real subscription counts).
-        // dimensions_.size() <= kMaxSchemaAttrs is a permanent, whole-lifetime invariant,
-        // enforced once in the constructor - no runtime check needed on this per-event path.
-        internedEvent = event;
+        // All three out-params are the CALLER's locals (matchEvent()/matchEventEach()), not
+        // locals here: `indexed` points into `internedVals`/`event`, and walkCandidates() reads
+        // it after this function returns - a dangling-pointer bug this refactor's predecessor
+        // introduced once already (caught by the test suite, see git history). Nothing here is
+        // shared across calls or threads - see StringInternTable's own comment for why a shared
+        // scratch buffer would reintroduce a real race.
+        //
+        // This used to deep-copy the whole event (every attribute name and string value) to
+        // intern it in place, and look each attribute up by name twice; now it is one hash
+        // lookup per event attribute and no allocation at all.
+        //
+        // An attribute repeated in the event: the last occurrence wins, for the tree walk as
+        // well as the full check (the walk used to visit every occurrence, which could report a
+        // single-predicate subscription twice). Attributes outside the schema are ignored -
+        // no predicate can reference one (insertSubscription rejects that).
+        // dimensions_.size() <= kMaxSchemaAttrs is a whole-lifetime invariant, enforced once in
+        // the constructor - no runtime check needed on this per-event path.
         indexed = std::span<const Value*>(indexedStorage.data(), dimensions_.size());
-        for (auto& pair : internedEvent) {
+        std::fill(indexed.begin(), indexed.end(), nullptr);
+        for (const auto& pair : event) {
             auto dimIt = dimensions_.find(pair.attr);
-            if (dimIt == dimensions_.end()) continue; // event attribute outside the schema - ignore, not an error
-            if (dimIt->second.schema.type == ValueType::kString) {
-                pair.val = Value(dimIt->second.schema.stringIntern->lookupForSearch(std::get<std::string>(pair.val)));
+            if (dimIt == dimensions_.end()) continue; // outside the schema - ignore, not an error
+            const DimensionIndex& dim = dimIt->second;
+            if (dim.schema.type == ValueType::kString) {
+                // A repeated attribute overwrites its dimension's slot (last occurrence wins), so
+                // at most one slot per dimension is ever constructed. For a string dimension the
+                // slot always comes from internedVals, never from the caller's event.
+                const std::int64_t id =
+                    dim.schema.stringIntern->lookupForSearch(std::get<std::string>(pair.val));
+                if (indexed[dim.index] != nullptr) {
+                    *const_cast<Value*>(indexed[dim.index]) = Value(id);
+                } else {
+                    indexed[dim.index] = internedVals.emplace(id);
+                }
+            } else {
+                indexed[dim.index] = &pair.val;
             }
-            indexed[dimIt->second.index] = &pair.val;
         }
 
-        std::vector<std::string> eventDims;
-        eventDims.reserve(internedEvent.size());
-        for (auto& pair : internedEvent) eventDims.push_back(pair.attr);
+        // The event's dimension signature depends only on which dimensions are present and on
+        // the leaf's DimSigLen (= bit width) - built lazily, once per distinct width, from the
+        // precomputed name hashes. It used to be rebuilt (re-hashing every attribute name, plus
+        // a heap allocation) for every single leaf matchPoint() returned.
+        // Two most recently used widths, replaced round-robin: leaves under one dimension's tree
+        // mostly share a width, so this nearly always hits.
+        std::optional<DimSig> sigCache[2];
+        std::size_t sigNext = 0;
+        auto eventSigFor = [&](std::size_t dimSigLen) -> const DimSig& {
+            for (auto& c : sigCache) {
+                if (c && c->numBits() == dimSigLen) return *c;
+            }
+            auto& slot = sigCache[sigNext];
+            sigNext ^= 1;
+            slot.emplace(dimSigLen);
+            for (std::size_t i = 0; i < indexed.size(); ++i) {
+                if (indexed[i] != nullptr) slot->addHash(dimsByIndex_[i]->nameHash);
+            }
+            return *slot;
+        };
 
-        // Walk each dimension's tree exactly once (matchPoint() is a real tree traversal, not
-        // free - doing this twice to get a size hint up front would cost far more than the
-        // push_back()s it's meant to save), collecting a pointer to every candidate group whose
-        // groupSig survives the isSubsetOf check, plus a running upper bound on the total number
-        // of candidate ids across all of them (ids.size() is O(1) - already known, no extra work
-        // to read it here). candidateGroups' own growth is unreserved but cheap: one entry per
-        // matching *group*, not per candidate id, so it stays small even when the id-level
-        // fan-out below is large.
+        // Walk each present dimension's tree exactly once (matchPoint() is a real tree
+        // traversal, not free - doing this twice to get a size hint up front would cost far
+        // more than the push_back()s it's meant to save), collecting a pointer to every
+        // candidate group whose groupSig survives the isSubsetOf check, plus a running upper
+        // bound on the total number of candidate ids across all of them (ids.size() is O(1)).
+        // candidateGroups' own growth is unreserved but cheap: one entry per matching *group*,
+        // not per candidate id, so it stays small even when the id-level fan-out is large.
         CandidateScan scan;
-        for (auto& pair : internedEvent) {
-            auto dimIt = dimensions_.find(pair.attr);
-            if (dimIt == dimensions_.end()) continue; // event attribute outside the schema - ignore, not an error
-            const DimensionIndex& dim = dimIt->second;
-
-            ElementKey key = detail::encodeValue(pair.val, dim.schema);
-            // A point can now be covered by several buckets at once (an equality bucket plus
-            // any number of ancestor range markers along its path - see ps_tree.hpp's
+        for (std::size_t i = 0; i < indexed.size(); ++i) {
+            if (indexed[i] == nullptr) continue;
+            const DimensionIndex& dim = *dimsByIndex_[i];
+            ElementKey key = detail::encodeValue(*indexed[i], dim.schema);
+            // A point can be covered by several buckets at once (an equality bucket plus any
+            // number of ancestor range markers along its path - see ps_tree.hpp's
             // canonical-decomposition redesign), not just one leaf.
-            for (LeafNode* leaf : dim.tree.matchPoint(key)) {
-                if (leaf->userData == nullptr) continue; // no subscription ever attached to this bucket
-
+            dim.tree.forEachMatchingLeaf(key, [&](LeafNode* leaf) {
+                if (leaf->userData == nullptr) return; // no subscription ever attached to this bucket
                 const LeafGroupState& state = *static_cast<LeafGroupState*>(leaf->userData);
-                DimSig eventSig = calculateDimSig(eventDims, state.dimSigLen);
+                const DimSig& eventSig = eventSigFor(state.dimSigLen);
                 for (auto& [groupSig, ids] : state.groups) {
                     if (!groupSig.isSubsetOf(eventSig)) continue; // group needs a dimension this event doesn't have
                     scan.candidateGroups.push_back(&ids);
                     scan.idUpperBound += ids.size();
                 }
-            }
+            });
         }
         return scan;
     }
@@ -1207,6 +1267,8 @@ private:
     }
 
     std::unordered_map<std::string, DimensionIndex> dimensions_;
+    // dimsByIndex_[d.index] == &d for every dimension (see the constructor).
+    std::vector<const DimensionIndex*> dimsByIndex_;
     std::unordered_map<std::uint64_t, StoredSubscription> subscriptions_;
 };
 

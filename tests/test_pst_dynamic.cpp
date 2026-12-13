@@ -68,6 +68,32 @@ std::vector<pstree::Subscription> fig3Subscriptions() {
 // Fig. 3's subscriptions have two same-tier predicates (kEq/kBetween/kLt/kGt are all
 // different tiers here), so opRank alone decides for every one of them regardless - this test
 // is unaffected by the cardinality-aware tie-break change.
+// An event that repeats an attribute: the last occurrence wins, for the tree walk as well as the
+// full predicate check. The walk used to visit every occurrence, so a single-predicate
+// subscription (proven by the walk alone, no re-check) was reported once per matching
+// occurrence - and a value matched only by an EARLIER occurrence was reported although the
+// full check (last value) disagrees.
+void test_repeated_event_attribute_last_occurrence_wins() {
+    pstree::PSTDynamic pstd({{"price", pstree::ValueType::kFloat}, {"symbol", pstree::ValueType::kString}});
+    pstd.insertSubscription({1, {P("price", pstree::CmpOp::kGt, {pstree::Value(10.0)})}});
+    pstd.insertSubscription({2, {P("symbol", pstree::CmpOp::kEq, {pstree::Value(std::string("A"))})}});
+
+    pstree::Event both_match = {{"price", pstree::Value(20.0)}, {"price", pstree::Value(30.0)},
+                                {"symbol", pstree::Value(std::string("A"))},
+                                {"symbol", pstree::Value(std::string("A"))}};
+    auto m = pstd.matchEvent(both_match);
+    require(std::count(m.begin(), m.end(), 1u) == 1, "repeated attribute: sub 1 reported exactly once");
+    require(std::count(m.begin(), m.end(), 2u) == 1, "repeated string attribute: sub 2 reported exactly once");
+    require(m.size() == 2, "repeated attribute: no duplicate ids");
+
+    pstree::Event earlier_only = {{"price", pstree::Value(20.0)}, {"price", pstree::Value(5.0)},
+                                  {"symbol", pstree::Value(std::string("A"))},
+                                  {"symbol", pstree::Value(std::string("B"))}};
+    m = pstd.matchEvent(earlier_only);
+    require(m.empty(), "repeated attribute: only the last occurrence counts");
+    require(pstd.matchEventCount(earlier_only) == 0, "matchEventCount agrees with matchEvent");
+}
+
 void test_select_acc_pred_matches_paper() {
     pstree::PSTDynamic pstd(fig3Schema());
     auto subs = fig3Subscriptions();
@@ -877,6 +903,7 @@ int main() {
     test_indexed_match_is_null_is_not_null();
     test_match_subscription_indexed_agrees_with_name_based();
     test_match_subscription_indexed_skipping_access_predicate();
+    test_repeated_event_attribute_last_occurrence_wins();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed\n";

@@ -110,6 +110,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <string_view>
 #include <vector>
 
 #include "pstree/order_key.hpp"
@@ -159,12 +160,13 @@ struct Predicate {
 
 namespace detail {
 struct ElementKeyHash {
+    // Hashes the digits' raw bytes in one pass (std::hash<std::string_view>: 8 bytes per step)
+    // rather than combining digit by digit - this runs for every event dimension on the match
+    // path (the equality-bucket lookup in forEachMatchingLeaf), and the per-digit combine was a
+    // serial dependency chain over all 16 digits of a 64-bit value.
     std::size_t operator()(const ElementKey& k) const noexcept {
-        std::size_t h = k.size();
-        for (auto e : k) {
-            h ^= std::hash<std::uint16_t>{}(e) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        }
-        return h;
+        return std::hash<std::string_view>{}(std::string_view(
+            reinterpret_cast<const char*>(k.begin()), k.size() * sizeof(std::uint16_t)));
     }
 };
 } // namespace detail
@@ -217,23 +219,31 @@ public:
     // Locates every bucket whose predicate space covers `val`.
     std::vector<LeafNode*> matchPoint(const ElementKey& val) const {
         std::vector<LeafNode*> results;
+        forEachMatchingLeaf(val, [&results](LeafNode* leaf) { results.push_back(leaf); });
+        return results;
+    }
+
+    // matchPoint() without the result vector: calls visit(leaf) for every covering bucket, in
+    // the same order - the per-event match path uses this (one vector allocation per event
+    // dimension saved).
+    template <typename Visit>
+    void forEachMatchingLeaf(const ElementKey& val, Visit&& visit) const {
         auto eqIt = equality_.find(val);
-        if (eqIt != equality_.end()) results.push_back(eqIt->second);
+        if (eqIt != equality_.end()) visit(eqIt->second);
 
         const InnerNode* node = root_;
         for (std::size_t level = 0; level < val.size() && node != nullptr; ++level) {
             std::uint16_t d = val[level];
             auto geEnd = node->geMarkers.upper_bound(d);
-            for (auto it = node->geMarkers.begin(); it != geEnd; ++it) results.push_back(it->second);
+            for (auto it = node->geMarkers.begin(); it != geEnd; ++it) visit(it->second);
             auto leBegin = node->leMarkers.lower_bound(d);
-            for (auto it = leBegin; it != node->leMarkers.end(); ++it) results.push_back(it->second);
+            for (auto it = leBegin; it != node->leMarkers.end(); ++it) visit(it->second);
             for (auto& entry : node->boundedMarkers) {
-                if (std::get<0>(entry) <= d && d <= std::get<1>(entry)) results.push_back(std::get<2>(entry));
+                if (std::get<0>(entry) <= d && d <= std::get<1>(entry)) visit(std::get<2>(entry));
             }
             auto childIt = node->p.find(d);
             node = (childIt != node->p.end()) ? childIt->second : nullptr;
         }
-        return results;
     }
 
     // Decrements predCounter on every bucket `pred` covers (throwing, not silently

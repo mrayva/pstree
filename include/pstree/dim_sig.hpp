@@ -18,6 +18,7 @@
 // trying to reproduce its literal bit strings - see test_pst_dynamic.cpp.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,15 +29,25 @@ namespace pstree {
 
 class DimSig {
 public:
-    explicit DimSig(std::size_t numBits) : numBits_(numBits), words_((numBits + 63) / 64, 0) {}
+    explicit DimSig(std::size_t numBits)
+        : numBits_(numBits), numWords_((numBits + 63) / 64) {
+        if (numWords_ > kInlineWords) heap_.assign(numWords_, 0);
+    }
 
     std::size_t numBits() const { return numBits_; }
+
+    // The hash add() derives its bits from - exposed so a caller can compute it once per
+    // dimension name and reuse it via addHash() (PSTDynamic does, for both the per-dimension
+    // names it already knows at construction and every per-event signature it builds).
+    static std::uint64_t hashDim(std::string_view dim) { return std::hash<std::string_view>{}(dim); }
 
     // Standard Kirsch-Mitzenmacher double hashing: two independent-enough hashes from one
     // std::hash call (split high/low), combined linearly for `kNumHashes` derived hash
     // functions - avoids computing kNumHashes genuinely independent hash functions.
-    void add(std::string_view dim) {
-        std::uint64_t full = std::hash<std::string_view>{}(dim);
+    void add(std::string_view dim) { addHash(hashDim(dim)); }
+
+    // Same bits as add(dim) for full == hashDim(dim).
+    void addHash(std::uint64_t full) {
         std::uint32_t h1 = static_cast<std::uint32_t>(full);
         std::uint32_t h2 = static_cast<std::uint32_t>(full >> 32) | 1u; // odd, avoids h2=0 degenerating to one hash
         for (int i = 0; i < kNumHashes; ++i) {
@@ -51,25 +62,31 @@ public:
     // and two DimSigs of the SAME length are compared for exact equality (operator==) to
     // decide whether a subscription belongs to an existing group.
     bool isSubsetOf(const DimSig& other) const {
-        std::size_t n = std::min(words_.size(), other.words_.size());
+        const std::uint64_t* mine = words();
+        const std::uint64_t* theirs = other.words();
+        std::size_t n = std::min(numWords_, other.numWords_);
         for (std::size_t i = 0; i < n; ++i) {
-            if ((words_[i] & ~other.words_[i]) != 0) return false;
+            if ((mine[i] & ~theirs[i]) != 0) return false;
         }
         // Any words beyond `other`'s length are implicitly all-zero on other's side - if
         // `this` has any bit set there, it can't be a subset.
-        for (std::size_t i = n; i < words_.size(); ++i) {
-            if (words_[i] != 0) return false;
+        for (std::size_t i = n; i < numWords_; ++i) {
+            if (mine[i] != 0) return false;
         }
         return true;
     }
 
-    bool operator==(const DimSig& other) const { return numBits_ == other.numBits_ && words_ == other.words_; }
+    bool operator==(const DimSig& other) const {
+        return numBits_ == other.numBits_ &&
+               std::equal(words(), words() + numWords_, other.words());
+    }
 
     struct Hasher {
         std::size_t operator()(const DimSig& sig) const {
             std::size_t h = sig.numBits_;
-            for (auto w : sig.words_) {
-                h ^= std::hash<std::uint64_t>{}(w) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            const std::uint64_t* w = sig.words();
+            for (std::size_t i = 0; i < sig.numWords_; ++i) {
+                h ^= std::hash<std::uint64_t>{}(w[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             }
             return h;
         }
@@ -77,11 +94,21 @@ public:
 
 private:
     static constexpr int kNumHashes = 2;
+    // PSTDynamic uses DimSigLen itself as the bit width: 4 bits to start, +1 each time a
+    // leaf's group count crosses growThreshold (pst_dynamic.hpp). Up to 256 bits fit inline,
+    // so building one - once per event per distinct length on the match path - never touches
+    // the heap in practice.
+    static constexpr std::size_t kInlineWords = 4;
 
-    void setBit(std::size_t bit) { words_[bit / 64] |= (std::uint64_t{1} << (bit % 64)); }
+    const std::uint64_t* words() const { return numWords_ > kInlineWords ? heap_.data() : inline_.data(); }
+    std::uint64_t* words() { return numWords_ > kInlineWords ? heap_.data() : inline_.data(); }
+
+    void setBit(std::size_t bit) { words()[bit / 64] |= (std::uint64_t{1} << (bit % 64)); }
 
     std::size_t numBits_;
-    std::vector<std::uint64_t> words_;
+    std::size_t numWords_;
+    std::array<std::uint64_t, kInlineWords> inline_{};
+    std::vector<std::uint64_t> heap_; // only when numWords_ > kInlineWords
 };
 
 // Builds a signature covering every dimension in `dims`, at the given bit width - the
