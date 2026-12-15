@@ -15,7 +15,8 @@ existing codebase.
 
 **Phase 3 complete**: integrated into `mrayva/nats_sidecar` as a third pluggable matching engine
 (`engine: pstree`) - see that repo's own README.md for the operator-support/limitations summary.
-PSTParallel (Phase 4) remains deliberately not started.
+PSTParallel (Phase 4) remains deliberately not started - re-evaluated 2026-12-14 and still not
+worth it for `nats_sidecar`; see "PSTParallel (Algorithm 7): why it is not implemented" below.
 
 **A real, architectural scaling limitation was found via `nats_sidecar`'s own
 `benchmarks/matching_engine_bench.cpp` benchmark, then FIXED (not just documented)**: the paper's
@@ -70,8 +71,63 @@ walkthrough.
 
 Both phases are clean under ASan+UBSan with leak detection, in CI and via ad-hoc extended
 multi-seed runs (60+ seeds, up to 3000 operations each) before being considered solid enough to
-build on. PSTParallel (Algorithm 7, the multicore extension) is deliberately not started - see the
-plan/TODO below.
+build on. PSTParallel (Algorithm 7, the multicore extension) is deliberately not started - see
+"PSTParallel (Algorithm 7): why it is not implemented" below.
+
+## PSTParallel (Algorithm 7): why it is not implemented
+
+Re-evaluated 2026-12-14 against the paper's Algorithm 7 text and measurements from
+`nats_sidecar`'s `benchmarks/matching_engine_bench.cpp`.
+
+**What Algorithm 7 is**: a three-stage pipeline joined by busy-polling queues. A dispatcher
+splits each event into its attribute-value pairs and routes each pair to the process queue that
+owns that attribute; (un)subscriptions are routed by their access predicate's attribute. Process
+threads own per-attribute trees: they apply inserts/deletes and, for an event pair, find the
+leaf and collect dimension-signature-filtered candidates. Those go to match queues, whose
+threads evaluate candidates in full, add hits to a shared `event.matchedSubs`, and count finished
+attributes until the event is complete. A periodic load balancer moves whole attributes from the
+slowest queue to the fastest, and shifts threads between the process and match stages.
+
+**Not the big lift it was assumed to be**: `PSTDynamic` is already a set of per-attribute trees
+keyed by access predicate, so the paper's partitioning maps directly onto it - the work would
+mostly be the threading around it.
+
+**Why it still does not pay off for `nats_sidecar`**:
+- *Parallelism is capped by attribute count.* One event spreads over at most as many threads as
+  it has attributes (2-10 in real schemas). If most subscriptions sit under one popular
+  attribute, nearly all the work lands on one queue; the load balancer moves whole attributes
+  and cannot split a hot one.
+- *Handoffs cost more than the match.* Each event crosses at least three queues (plus one per
+  attribute) and finishes on shared result state, while a realistic event's whole match takes
+  about 0.6 us.
+- *Cores are already used.* `nats_sidecar` matches different events concurrently (worker threads
+  sharing one engine under a read lock, plus several instances in a queue group). Algorithm 7
+  adds no capacity there - it repartitions the same cores into a fixed pipeline, and its
+  polling loops keep idle threads at 100% CPU.
+- *At high fan-out, publishing dominates.* Measured match cost scales with hits (synthetic
+  workload, ~27% selectivity):
+
+  | Subscriptions | Matches/event | Match time/event |
+  |---:|---:|---:|
+  | 1,000 | 264 | 3.7 us |
+  | 10,000 | 2,721 | 55 us |
+  | 100,000 | 27,104 | 0.93 ms |
+  | 500,000 | 135,415 | 13.9 ms |
+
+  That is about 35-100 ns per hit, against about 0.8 us to publish each resulting NATS message
+  (measured output ceiling ~1.2M msgs/s) - matching is roughly 4-11% of the per-hit cost.
+
+**The one idea worth borrowing**: routing subscription changes through the same per-attribute
+queues gives each tree a single writer and no lock. In `nats_sidecar` a subscription change
+takes an exclusive lock that briefly pauses every worker; at ~8 us per insert, a 100k-subscription
+reload is ~0.8 s of exclusive-lock time in total (unmeasured as actual matching latency). If
+reloads ever cause latency spikes, cheaper fixes come first: apply changes in small batches under
+the lock, or build a new engine on the side and swap it in.
+
+**Revisit if**: a deployment has hundreds of thousands of broad subscriptions, idle cores, and
+per-event latency (not throughput) as the requirement. Even then, splitting one event's candidate
+walk across a thread pool above a candidate-count threshold is a smaller first step than the
+full pipeline.
 
 ## PS-Tree redesign: canonical ancestor markers (2026-08-27)
 
@@ -270,8 +326,9 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_
 - [ ] `list_valued` attribute support (nats_sidecar's `string_list`/`integer_list` - no direct
       analog in the paper's single-attribute-value-pair model) - not pursued; nats_sidecar's
       integration rejects these at subscribe time instead (see above).
-- [ ] PSTParallel (Algorithm 7) - a much bigger, separate architectural lift, deliberately not
-      scoped yet.
+- [ ] PSTParallel (Algorithm 7) - evaluated and deliberately not pursued for `nats_sidecar`; see
+      "PSTParallel (Algorithm 7): why it is not implemented" above for the reasoning and the
+      conditions under which to revisit.
 - [ ] Zero-counter bucket reclamation (deferred, see the redesign section above for why eager
       freeing on decrement is unsafe as-is) - not a correctness requirement, but real memory growth
       under long-running insert/delete churn.
