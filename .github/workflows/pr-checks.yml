@@ -17,7 +17,7 @@ concurrency:
 jobs:
   test:
     name: ${{ matrix.compiler }} build and test
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -47,7 +47,7 @@ jobs:
 
   sanitizers:
     name: Clang ASan and UBSan
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
