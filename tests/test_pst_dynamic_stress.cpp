@@ -174,11 +174,54 @@ std::vector<std::uint64_t> bruteForceMatch(const pstree::Event& event, const std
     return out;
 }
 
+// The same event by attribute position (PSTDynamic::attributeIndex()), for the IndexedEvent
+// variants of matchEvent()/matchEventCount().
+pstree::IndexedEvent toIndexed(const pstree::PSTDynamic& pstd, const pstree::Event& event) {
+    pstree::IndexedEvent out;
+    for (const auto& pair : event) {
+        auto index = pstd.attributeIndex(pair.attr);
+        require(index.has_value(), "every generated attribute is in the schema");
+        if (index) out.push_back({*index, pair.val});
+    }
+    return out;
+}
+
+std::vector<std::uint64_t> sorted(std::vector<std::uint64_t> ids) {
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+// The IndexedEvent variants must give exactly what the by-name overloads give, including for
+// a pair outside the schema (ignored) and a repeated attribute (last occurrence wins) - two
+// shapes the brute-force oracle itself doesn't model.
+void checkIndexedAgrees(const pstree::PSTDynamic& pstd, const pstree::Event& event,
+                        const std::vector<std::uint64_t>& byName, const std::vector<Dim>& dims,
+                        std::mt19937& rng) {
+    pstree::IndexedEvent indexed = toIndexed(pstd, event);
+    require(sorted(pstd.matchIndexedEvent(indexed)) == byName, "IndexedEvent matchEvent diverged from by-name");
+    require(pstd.matchIndexedEventCount(indexed) == byName.size(), "IndexedEvent matchEventCount diverged");
+
+    pstree::IndexedEvent offSchema = indexed;
+    offSchema.push_back({dims.size() + 3, pstree::Value(std::int64_t{1})});
+    require(sorted(pstd.matchIndexedEvent(offSchema)) == byName, "an off-schema index must be ignored");
+
+    if (!event.empty()) {
+        pstree::Event repeated = event;
+        const auto& first = event.front();
+        auto dimIt = std::find_if(dims.begin(), dims.end(),
+                                  [&](const Dim& d) { return d.name == first.attr; });
+        repeated.push_back({first.attr, randomValue(*dimIt, rng)});
+        require(sorted(pstd.matchIndexedEvent(toIndexed(pstd, repeated))) == sorted(pstd.matchEvent(repeated)),
+                "a repeated attribute must resolve the same way by position as by name");
+    }
+}
+
 void test_random_insert_delete_matches_brute_force() {
     constexpr int kOperations = 400;
     constexpr int kEventsPerCheck = 15;
 
     std::mt19937 rng(0xBADC0FFE);
+    std::mt19937 indexedRng(0x1DE7ED);  // separate, so the oracle test's own sequence is unchanged
     auto dims = makeDims();
     pstree::PSTDynamic pstd(makeSchema(dims));
     std::vector<pstree::Subscription> active;
@@ -220,6 +263,7 @@ void test_random_insert_delete_matches_brute_force() {
             auto expected = bruteForceMatch(event, active);
             auto actual = pstd.matchEvent(event);
             std::sort(actual.begin(), actual.end());
+            checkIndexedAgrees(pstd, event, actual, dims, indexedRng);
             if (expected != actual) {
                 std::cerr << "MISMATCH at iter " << iter << ": expected " << expected.size()
                           << " matches, got " << actual.size() << "\n";

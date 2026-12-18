@@ -791,6 +791,28 @@ public:
         return matchingSubs;
     }
 
+    // matchEvent() for an event given by attribute position (see IndexedEvent and
+    // attributeIndex()): the same matches, without resolving each attribute name against the
+    // schema. A pair whose index is outside the schema is ignored, as an off-schema name is.
+    // Named apart from matchEvent() rather than overloaded, so a braced argument such as
+    // matchEvent({}) stays unambiguous.
+    std::vector<std::uint64_t> matchIndexedEvent(const IndexedEvent& event) const {
+        InternedValues internedVals;
+        std::array<const Value*, kMaxSchemaAttrs> indexedStorage;
+        std::span<const Value*> indexed;
+        CandidateScan scan = scanCandidates(event, internedVals, indexedStorage, indexed);
+
+        std::vector<std::uint64_t> matchingSubs;
+        matchingSubs.reserve(scan.idUpperBound + nullOnlySubCount_);
+        walkCandidates(scan, indexed, [&matchingSubs](std::uint64_t id) {
+            matchingSubs.push_back(id);
+        });
+        walkNullOnlySubscriptionsIndexed(indexed, [&matchingSubs](std::uint64_t id) {
+            matchingSubs.push_back(id);
+        });
+        return matchingSubs;
+    }
+
     // Same matching walk as matchEvent(), but invokes visit(id) once per match instead of
     // collecting into a vector - no std::vector<std::uint64_t> is ever built here, on either the
     // fast (access-predicate-only) or full-check path. Exists specifically for a caller (see
@@ -808,6 +830,17 @@ public:
         walkNullOnlySubscriptions(event, visit);
     }
 
+    // matchEventEach() for an IndexedEvent - see matchIndexedEvent().
+    template <typename Visit>
+    void matchIndexedEventEach(const IndexedEvent& event, Visit&& visit) const {
+        InternedValues internedVals;
+        std::array<const Value*, kMaxSchemaAttrs> indexedStorage;
+        std::span<const Value*> indexed;
+        CandidateScan scan = scanCandidates(event, internedVals, indexedStorage, indexed);
+        walkCandidates(scan, indexed, visit);
+        walkNullOnlySubscriptionsIndexed(indexed, visit);
+    }
+
     // Convenience built on matchEventEach(): the number of matches for `event`, always exactly
     // matchEvent(event).size() (see this project's own differential test), without ever building
     // the vector matchEvent() would need to compute that same number.
@@ -815,6 +848,22 @@ public:
         std::size_t count = 0;
         matchEventEach(event, [&count](std::uint64_t) { ++count; });
         return count;
+    }
+
+    // matchEventCount() for an IndexedEvent - see matchIndexedEvent().
+    std::size_t matchIndexedEventCount(const IndexedEvent& event) const {
+        std::size_t count = 0;
+        matchIndexedEventEach(event, [&count](std::uint64_t) { ++count; });
+        return count;
+    }
+
+    // The ordinal of attribute `name` in the schema this PSTDynamic was constructed with - its
+    // position in that AttrSchema vector, fixed for the object's lifetime - for building an
+    // IndexedEvent. nullopt if `name` is not in the schema.
+    std::optional<std::size_t> attributeIndex(std::string_view name) const {
+        auto it = dimensions_.find(std::string(name));
+        if (it == dimensions_.end()) return std::nullopt;
+        return it->second.index;
     }
 
     // Algorithm 6, DeleteSubscription.
@@ -1121,7 +1170,18 @@ private:
     // existing test suite immediately, before being committed - see git history). Keeping all
     // three as the CALLER's own locals, passed in by reference, is what keeps their lifetimes
     // tied to the caller's own stack frame instead of this one.
-    CandidateScan scanCandidates(const Event& event,
+    // The schema dimension an event pair refers to - by name for an Event, by ordinal for an
+    // IndexedEvent - or nullptr for one outside the schema (ignored, not an error).
+    const DimensionIndex* dimensionFor(const EventPair& pair) const {
+        auto dimIt = dimensions_.find(pair.attr);
+        return dimIt == dimensions_.end() ? nullptr : &dimIt->second;
+    }
+    const DimensionIndex* dimensionFor(const IndexedEventPair& pair) const {
+        return pair.index < dimsByIndex_.size() ? dimsByIndex_[pair.index] : nullptr;
+    }
+
+    template <typename EventT>
+    CandidateScan scanCandidates(const EventT& event,
                                   InternedValues& internedVals,
                                   std::array<const Value*, kMaxSchemaAttrs>& indexedStorage,
                                   std::span<const Value*>& indexed) const {
@@ -1157,9 +1217,9 @@ private:
         indexed = std::span<const Value*>(indexedStorage.data(), dimensions_.size());
         std::fill(indexed.begin(), indexed.end(), nullptr);
         for (const auto& pair : event) {
-            auto dimIt = dimensions_.find(pair.attr);
-            if (dimIt == dimensions_.end()) continue; // outside the schema - ignore, not an error
-            const DimensionIndex& dim = dimIt->second;
+            const DimensionIndex* dimPtr = dimensionFor(pair);
+            if (dimPtr == nullptr) continue; // outside the schema - ignore, not an error
+            const DimensionIndex& dim = *dimPtr;
             if (dim.schema.type == ValueType::kString) {
                 // A repeated attribute overwrites its dimension's slot (last occurrence wins), so
                 // at most one slot per dimension is ever constructed. For a string dimension the
@@ -1420,6 +1480,23 @@ private:
             if (findAttr(event, triggerAttr) != nullptr) continue; // trigger present - can never match
             for (const StoredSubscription* subPtr : bucket) {
                 if (matchSubscription(event, subPtr->sub)) visit(subPtr->sub.id);
+            }
+        }
+    }
+
+    // walkNullOnlySubscriptions() for an IndexedEvent, checking presence in scanCandidates()'s
+    // schema-indexed array instead of the raw event. Equivalent: a null-only subscription tests
+    // only presence, and every one of its attributes is in the schema (insertSubscription
+    // rejects any other), so "absent from the event" and "nullptr in `indexed`" are the same.
+    // Every subscription in one bucket shares its trigger attribute (its first predicate's).
+    template <typename Visit>
+    void walkNullOnlySubscriptionsIndexed(std::span<const Value* const> indexed, Visit&& visit) const {
+        for (const auto& [triggerAttr, bucket] : nullOnlySubsByTriggerAttr_) {
+            if (bucket.empty()) continue;
+            const std::uint8_t trigger = bucket.front()->sub.predicates[0].attrIndex;
+            if (trigger < indexed.size() && indexed[trigger] != nullptr) continue; // present - can never match
+            for (const StoredSubscription* subPtr : bucket) {
+                if (matchSubscriptionIndexed(indexed, subPtr->sub)) visit(subPtr->sub.id);
             }
         }
     }

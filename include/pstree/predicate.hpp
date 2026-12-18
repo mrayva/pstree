@@ -408,6 +408,17 @@ struct EventPair {
 };
 using Event = std::vector<EventPair>;
 
+// An event whose attributes are given by position instead of by name: `index` is the
+// attribute's ordinal in the schema PSTDynamic was constructed with (PSTDynamic::
+// attributeIndex()). PSTDynamic::matchIndexedEvent() and its siblings take one in place of an
+// Event, with the same matching semantics, and skip resolving every attribute name against the
+// schema.
+struct IndexedEventPair {
+    std::size_t index;
+    Value val;
+};
+using IndexedEvent = std::vector<IndexedEventPair>;
+
 inline const Value* findAttr(const Event& event, std::string_view attr) {
     for (const auto& pair : event) {
         if (pair.attr == attr) return &pair.val;
