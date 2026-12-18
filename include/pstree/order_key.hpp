@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -152,6 +153,63 @@ public:
     }
     bool operator!=(const ElementKey& other) const noexcept { return !(*this == other); }
 
+    // A hash of the digits, cheap enough for the match path, where PSTree's equality-bucket
+    // lookup hashes one key per event dimension (see ps_tree.hpp's ElementKeyHash). It replaced
+    // std::hash<std::string_view> over the same bytes, which was the largest single cost of
+    // matching an event in nats_sidecar's profile. A 64-bit value's key is 16 digits = 32
+    // bytes; what made hashing it slow was not the out-of-line call but a serial chain - every
+    // 8-byte word mixed into the previous word's result, about 30 cycles for 32 bytes.
+    //
+    // wyhash's construction instead: each 16-byte chunk becomes one 64x64->128-bit multiply of
+    // its two words (each xored with a constant), folded to 64 bits (mum()). The chunks don't
+    // depend on each other, so the CPU overlaps their multiplies; their results are xored
+    // together and one more mum() with the length finishes. A chunk's position is mixed into
+    // its first word, so equal chunks in different places don't cancel out. (mum's weakness -
+    // a word equal to its constant zeroes the product - needs a word of exactly that value;
+    // digit words never are one.) Without a 128-bit integer type it falls back to the serial
+    // fold. Neither this nor std::hash is seeded, so this resists crafted keys no worse.
+    std::size_t digitHash() const noexcept {
+        const auto* p = reinterpret_cast<const unsigned char*>(data());
+        const std::size_t n = size_ * sizeof(std::uint16_t);
+        constexpr std::uint64_t k0 = 0xa0761d6478bd642fULL, k1 = 0xe7037ed1a0b428dbULL,
+                                k2 = 0x8ebc6af09c88c6e3ULL, k3 = 0x589965cc75374cc3ULL;
+#if defined(__SIZEOF_INT128__)
+        auto mum = [](std::uint64_t a, std::uint64_t b) -> std::uint64_t {
+            const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+            return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
+        };
+        std::uint64_t h = 0;
+        std::size_t off = 0;
+        std::uint64_t chunk = 0;
+        for (; off + 16 <= n; off += 16, ++chunk) {
+            std::uint64_t w[2];
+            std::memcpy(w, p + off, 16);
+            h ^= mum(w[0] ^ k0 ^ (chunk * k2), w[1] ^ k1);
+        }
+        if (off < n) {
+            // The last, partial chunk, zero-padded (the length below tells padding apart).
+            std::uint64_t w[2] = {0, 0};
+            std::memcpy(w, p + off, n - off);
+            h ^= mum(w[0] ^ k0 ^ (chunk * k2), w[1] ^ k1);
+        }
+        return static_cast<std::size_t>(mum(h ^ k2, static_cast<std::uint64_t>(n) ^ k3));
+#else
+        std::uint64_t h = k0 ^ (static_cast<std::uint64_t>(n) * k1);
+        for (std::size_t off = 0; off < n; off += 8) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, p + off, std::min<std::size_t>(8, n - off));
+            h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 32;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
+        return static_cast<std::size_t>(h);
+#endif
+    }
+
     // No std::hash<ElementKey> specialization - matches this codebase's own existing
     // convention (see DimSig::Hasher) of a nested Hasher struct passed explicitly as a
     // container's Hash template parameter, rather than specializing std::hash for a
@@ -221,6 +279,33 @@ inline ElementKey chunk64(std::uint64_t key, std::size_t chunks, std::size_t bit
     return out;
 }
 
+// chunk64() with the shape fixed at compile time - what Int64Codec and DoubleCodec use, on the
+// match path for every event value. Same digits in the same order. On a little-endian host
+// four digits at a time are assembled in a register and stored as one 8-byte word: the key is
+// hashed (ElementKey::digitHash(), 8 bytes per load) right after it is built, and stored one
+// 2-byte digit at a time each of those loads had to wait for four separate pending stores to
+// reach the cache (a load can't be forwarded from several smaller stores) - which made that
+// hash the costliest step of a lookup.
+template <std::size_t Chunks, std::size_t BitsPerChunk>
+inline ElementKey chunk64(std::uint64_t key) {
+    static_assert(BitsPerChunk >= 1 && BitsPerChunk <= 16 && Chunks * BitsPerChunk <= 64);
+    constexpr std::uint64_t kMask = (std::uint64_t{1} << BitsPerChunk) - 1;
+    auto digit = [key](std::size_t i) -> std::uint64_t {
+        return (key >> ((Chunks - 1 - i) * BitsPerChunk)) & kMask;
+    };
+    ElementKey out(Chunks);
+    std::size_t i = 0;
+    if constexpr (std::endian::native == std::endian::little) {
+        for (; i + 4 <= Chunks; i += 4) {
+            const std::uint64_t w =
+                digit(i) | (digit(i + 1) << 16) | (digit(i + 2) << 32) | (digit(i + 3) << 48);
+            std::memcpy(out.begin() + i, &w, sizeof w);
+        }
+    }
+    for (; i < Chunks; ++i) out[i] = static_cast<std::uint16_t>(digit(i));
+    return out;
+}
+
 inline std::uint64_t unchunk64(const ElementKey& elems, std::size_t bits_per_chunk) {
     std::uint64_t key = 0;
     for (std::size_t i = 0; i < elems.size(); ++i) {
@@ -285,7 +370,7 @@ struct Int64Codec {
         // bit 0) once viewed as unsigned, and two's complement ordering is already
         // monotonic within each sign, so only the sign bit itself needs flipping.
         std::uint64_t bits = static_cast<std::uint64_t>(v) ^ (std::uint64_t{1} << 63);
-        return detail::chunk64(bits, kChunks, kBitsPerChunk);
+        return detail::chunk64<kChunks, kBitsPerChunk>(bits);
     }
 
     static std::int64_t decode(const ElementKey& e) {
@@ -323,7 +408,7 @@ struct DoubleCodec {
         // negative values, which have larger raw magnitude bits, sort first); if unset
         // (non-negative), flip only the sign bit (so positives sort after all negatives).
         std::uint64_t mask = (bits & (std::uint64_t{1} << 63)) ? ~std::uint64_t{0} : (std::uint64_t{1} << 63);
-        return detail::chunk64(bits ^ mask, kChunks, kBitsPerChunk);
+        return detail::chunk64<kChunks, kBitsPerChunk>(bits ^ mask);
     }
 
     static double decode(const ElementKey& e) {

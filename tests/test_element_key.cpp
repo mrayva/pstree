@@ -8,6 +8,8 @@
 // copy/move, and self-assignment specifically. Run under ASan+UBSan in CI, same as every
 // other suite here, to catch use-after-free/leaks/overflows directly.
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -252,7 +254,79 @@ void test_mixed_operations_stress() {
 
 } // namespace
 
+// digitHash(): equal keys hash equal (inline and heap, including copies), and distinct keys
+// spread - no full-width collisions and no crowded buckets over the keys PSTree actually
+// hashes (Int64Codec encodings of dense and sparse values) plus every length that exercises
+// the partial last word.
+void test_digit_hash() {
+    pstree::ElementKey a{1, 2, 3}, b{1, 2, 3}, c{1, 2, 4}, d{1, 2, 3, 0};
+    require(a.digitHash() == b.digitHash(), "digitHash: equal keys hash equal");
+    require(a.digitHash() != c.digitHash(), "digitHash: one differing digit changes the hash");
+    require(a.digitHash() != d.digitHash(), "digitHash: a trailing zero digit changes the hash");
+    pstree::ElementKey big(64), big2(64);
+    big[63] = 7;
+    big2[63] = 7;
+    pstree::ElementKey bigCopy = big;
+    require(big.digitHash() == big2.digitHash() && big.digitHash() == bigCopy.digitHash(),
+            "digitHash: equal heap keys hash equal");
+
+    // Distinct keys (the sample repeats a few: powers of 3 inside the dense range) against
+    // distinct hashes. The set hashes with the old byte hash, independent of digitHash().
+    std::unordered_map<std::size_t, int> seen;
+    std::unordered_map<std::string, int> distinct;
+    auto add = [&](const pstree::ElementKey& k) {
+        ++distinct[std::string(reinterpret_cast<const char*>(k.begin()),
+                               k.size() * sizeof(std::uint16_t))];
+        ++seen[k.digitHash()];
+    };
+    for (std::int64_t v = -100000; v < 100000; ++v) add(pstree::Int64Codec::encode(v));
+    for (std::int64_t v = 1; v > 0 && v < (std::int64_t{1} << 62); v *= 3) {
+        add(pstree::Int64Codec::encode(v));
+        add(pstree::Int64Codec::encode(-v));
+    }
+    for (std::size_t len = 1; len <= 33; ++len) {
+        for (std::uint16_t x = 0; x < 50; ++x) {
+            pstree::ElementKey k(len);
+            k[len - 1] = static_cast<std::uint16_t>(x + 1);
+            add(k);
+        }
+    }
+    require(seen.size() == distinct.size(), "digitHash: no 64-bit collisions across the sample");
+
+    std::unordered_map<pstree::ElementKey, int, decltype([](const pstree::ElementKey& k) {
+        return k.digitHash();
+    })> table;
+    for (std::int64_t v = 0; v < 100000; ++v) table.emplace(pstree::Int64Codec::encode(v * 1000), 0);
+    std::size_t worst = 0;
+    for (std::size_t i = 0; i < table.bucket_count(); ++i) worst = std::max(worst, table.bucket_size(i));
+    require(worst <= 12, "digitHash: an unordered_map bucket holds " + std::to_string(worst) + " keys");
+}
+
+// chunk64<Chunks, Bits>() (the codecs' compile-time shape, which stores four digits per
+// 8-byte word on little-endian hosts) produces exactly the runtime chunk64()'s digits.
+void test_chunk64_fixed_shape_matches_runtime() {
+    auto check = [](std::uint64_t v) {
+        require(pstree::detail::chunk64<16, 4>(v) == pstree::detail::chunk64(v, 16, 4),
+                "chunk64<16,4> differs from chunk64(v,16,4) for " + std::to_string(v));
+        require(pstree::detail::chunk64<5, 12>(v) == pstree::detail::chunk64(v, 5, 12),
+                "chunk64<5,12> differs from chunk64(v,5,12) for " + std::to_string(v));
+        require(pstree::detail::chunk64<4, 16>(v) == pstree::detail::chunk64(v, 4, 16),
+                "chunk64<4,16> differs from chunk64(v,4,16) for " + std::to_string(v));
+    };
+    std::uint64_t x = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 10000; ++i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        check(x);
+        check(static_cast<std::uint64_t>(i));
+    }
+    check(0);
+    check(~std::uint64_t{0});
+    check(std::uint64_t{1} << 63);
+}
+
 int main() {
+    test_digit_hash();
+    test_chunk64_fixed_shape_matches_runtime();
     test_default_construction();
     test_sized_construction_is_zero_filled();
     test_initializer_list_construction();

@@ -160,14 +160,11 @@ struct Predicate {
 
 namespace detail {
 struct ElementKeyHash {
-    // Hashes the digits' raw bytes in one pass (std::hash<std::string_view>: 8 bytes per step)
-    // rather than combining digit by digit - this runs for every event dimension on the match
-    // path (the equality-bucket lookup in forEachMatchingLeaf), and the per-digit combine was a
-    // serial dependency chain over all 16 digits of a 64-bit value.
-    std::size_t operator()(const ElementKey& k) const noexcept {
-        return std::hash<std::string_view>{}(std::string_view(
-            reinterpret_cast<const char*>(k.begin()), k.size() * sizeof(std::uint16_t)));
-    }
+    // Runs for every event dimension on the match path (the equality-bucket lookup in
+    // forEachMatchingLeaf) - see ElementKey::digitHash() for why it is hand-rolled. (Before
+    // that it was std::hash<std::string_view> over the digits' bytes, and before that a
+    // digit-by-digit combine: a serial dependency chain over all 16 digits of a 64-bit value.)
+    std::size_t operator()(const ElementKey& k) const noexcept { return k.digitHash(); }
 };
 } // namespace detail
 
