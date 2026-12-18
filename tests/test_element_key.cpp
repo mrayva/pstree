@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -280,7 +281,7 @@ void test_digit_hash() {
         ++seen[k.digitHash()];
     };
     for (std::int64_t v = -100000; v < 100000; ++v) add(pstree::Int64Codec::encode(v));
-    for (std::int64_t v = 1; v > 0 && v < (std::int64_t{1} << 62); v *= 3) {
+    for (std::int64_t v = 1; v <= std::numeric_limits<std::int64_t>::max() / 3; v *= 3) {
         add(pstree::Int64Codec::encode(v));
         add(pstree::Int64Codec::encode(-v));
     }
