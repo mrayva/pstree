@@ -23,6 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#if defined(__SSE2__) && defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +73,12 @@ public:
     explicit ElementKey(std::size_t n) {
         reallocateDiscardingContents(n);
         std::fill(data(), data() + n, std::uint16_t{0});
+    }
+
+    // `n` digits copied from `digits`.
+    ElementKey(const std::uint16_t* digits, std::size_t n) {
+        reallocateDiscardingContents(n);
+        std::memcpy(data(), digits, n * sizeof(std::uint16_t));
     }
 
     ElementKey(std::initializer_list<std::uint16_t> init) {
@@ -171,43 +180,24 @@ public:
     std::size_t digitHash() const noexcept {
         const auto* p = reinterpret_cast<const unsigned char*>(data());
         const std::size_t n = size_ * sizeof(std::uint16_t);
-        constexpr std::uint64_t k0 = 0xa0761d6478bd642fULL, k1 = 0xe7037ed1a0b428dbULL,
-                                k2 = 0x8ebc6af09c88c6e3ULL, k3 = 0x589965cc75374cc3ULL;
 #if defined(__SIZEOF_INT128__)
-        auto mum = [](std::uint64_t a, std::uint64_t b) -> std::uint64_t {
-            const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
-            return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
-        };
-        std::uint64_t h = 0;
-        std::size_t off = 0;
-        std::uint64_t chunk = 0;
-        for (; off + 16 <= n; off += 16, ++chunk) {
-            std::uint64_t w[2];
-            std::memcpy(w, p + off, 16);
-            h ^= mum(w[0] ^ k0 ^ (chunk * k2), w[1] ^ k1);
+        if (n == 32) {
+            // Every 64-bit value's key (16 digits): hashAnyLength()'s loop unrolled - two
+            // chunks, no partial one, same value. Kept apart from that loop, whose zero-padded
+            // partial chunk needs a stack buffer, so this common case runs without a frame;
+            // and one 8-byte load per word, straight into registers (a single 32-byte memcpy
+            // made GCC bounce the words through the stack).
+            auto word = [p](std::size_t i) {
+                std::uint64_t w;
+                std::memcpy(&w, p + 8 * i, 8);
+                return w;
+            };
+            const std::uint64_t h = mum(word(0) ^ kHash0, word(1) ^ kHash1) ^
+                                    mum(word(2) ^ kHash0 ^ kHash2, word(3) ^ kHash1);
+            return static_cast<std::size_t>(mum(h ^ kHash2, std::uint64_t{32} ^ kHash3));
         }
-        if (off < n) {
-            // The last, partial chunk, zero-padded (the length below tells padding apart).
-            std::uint64_t w[2] = {0, 0};
-            std::memcpy(w, p + off, n - off);
-            h ^= mum(w[0] ^ k0 ^ (chunk * k2), w[1] ^ k1);
-        }
-        return static_cast<std::size_t>(mum(h ^ k2, static_cast<std::uint64_t>(n) ^ k3));
-#else
-        std::uint64_t h = k0 ^ (static_cast<std::uint64_t>(n) * k1);
-        for (std::size_t off = 0; off < n; off += 8) {
-            std::uint64_t w = 0;
-            std::memcpy(&w, p + off, std::min<std::size_t>(8, n - off));
-            h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
-            h ^= h >> 32;
-        }
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdULL;
-        h ^= h >> 33;
-        h *= 0xc4ceb9fe1a85ec53ULL;
-        h ^= h >> 33;
-        return static_cast<std::size_t>(h);
 #endif
+        return hashAnyLength(p, n);
     }
 
     // No std::hash<ElementKey> specialization - matches this codebase's own existing
@@ -225,6 +215,53 @@ public:
     };
 
 private:
+    static constexpr std::uint64_t kHash0 = 0xa0761d6478bd642fULL, kHash1 = 0xe7037ed1a0b428dbULL,
+                                   kHash2 = 0x8ebc6af09c88c6e3ULL, kHash3 = 0x589965cc75374cc3ULL;
+#if defined(__SIZEOF_INT128__)
+    static std::uint64_t mum(std::uint64_t a, std::uint64_t b) noexcept {
+        const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+        return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
+    }
+#endif
+
+    // digitHash() for any key length: `n` bytes at `p`.
+#if defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    static std::size_t hashAnyLength(const unsigned char* p, std::size_t n) noexcept {
+#if defined(__SIZEOF_INT128__)
+        std::uint64_t h = 0;
+        std::size_t off = 0;
+        std::uint64_t chunk = 0;
+        for (; off + 16 <= n; off += 16, ++chunk) {
+            std::uint64_t w[2];
+            std::memcpy(w, p + off, 16);
+            h ^= mum(w[0] ^ kHash0 ^ (chunk * kHash2), w[1] ^ kHash1);
+        }
+        if (off < n) {
+            // The last, partial chunk, zero-padded (the length below tells padding apart).
+            std::uint64_t w[2] = {0, 0};
+            std::memcpy(w, p + off, n - off);
+            h ^= mum(w[0] ^ kHash0 ^ (chunk * kHash2), w[1] ^ kHash1);
+        }
+        return static_cast<std::size_t>(mum(h ^ kHash2, static_cast<std::uint64_t>(n) ^ kHash3));
+#else
+        std::uint64_t h = kHash0 ^ (static_cast<std::uint64_t>(n) * kHash1);
+        for (std::size_t off = 0; off < n; off += 8) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, p + off, std::min<std::size_t>(8, n - off));
+            h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 32;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
+        return static_cast<std::size_t>(h);
+#endif
+    }
+
     // Raw inline storage - never placement-new'd/destroyed element-by-element, since
     // uint16_t is trivial; only ever touched via memcpy/std::fill on the range [0, size_).
     std::uint16_t inline_[kInlineCapacity];
@@ -285,7 +322,9 @@ inline ElementKey chunk64(std::uint64_t key, std::size_t chunks, std::size_t bit
 // hashed (ElementKey::digitHash(), 8 bytes per load) right after it is built, and stored one
 // 2-byte digit at a time each of those loads had to wait for four separate pending stores to
 // reach the cache (a load can't be forwarded from several smaller stores) - which made that
-// hash the costliest step of a lookup.
+// hash the costliest step of a lookup. Int64Codec/DoubleCodec's own shape (16 digits of 4 bits)
+// goes further on x86-64: all 16 digits come out of a few SSE2 instructions instead of a
+// shift-and-mask loop that, with its zero-fill, was most of the cost of encoding a value.
 template <std::size_t Chunks, std::size_t BitsPerChunk>
 inline ElementKey chunk64(std::uint64_t key) {
     static_assert(BitsPerChunk >= 1 && BitsPerChunk <= 16 && Chunks * BitsPerChunk <= 64);
@@ -293,6 +332,23 @@ inline ElementKey chunk64(std::uint64_t key) {
     auto digit = [key](std::size_t i) -> std::uint64_t {
         return (key >> ((Chunks - 1 - i) * BitsPerChunk)) & kMask;
     };
+#if defined(__SSE2__) && defined(__x86_64__)
+    if constexpr (Chunks == 16 && BitsPerChunk == 4) {
+        // The 64-bit key's 16 nibbles, most significant first, each widened to a uint16 digit:
+        // byte-swap so the most significant byte comes first, split every byte into its high
+        // and low nibble, interleave them (high first), and zero-extend bytes to 16 bits.
+        const __m128i bytes = _mm_cvtsi64_si128(static_cast<long long>(__builtin_bswap64(key)));
+        const __m128i low4 = _mm_set1_epi8(0x0F);
+        const __m128i lo = _mm_and_si128(bytes, low4);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), low4);
+        const __m128i nibbles = _mm_unpacklo_epi8(hi, lo);
+        const __m128i zero = _mm_setzero_si128();
+        alignas(16) std::uint16_t digits[16];
+        _mm_store_si128(reinterpret_cast<__m128i*>(digits), _mm_unpacklo_epi8(nibbles, zero));
+        _mm_store_si128(reinterpret_cast<__m128i*>(digits + 8), _mm_unpackhi_epi8(nibbles, zero));
+        return ElementKey(digits, 16);
+    }
+#endif
     ElementKey out(Chunks);
     std::size_t i = 0;
     if constexpr (std::endian::native == std::endian::little) {

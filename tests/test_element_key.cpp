@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -305,6 +306,48 @@ void test_digit_hash() {
 
 // chunk64<Chunks, Bits>() (the codecs' compile-time shape, which stores four digits per
 // 8-byte word on little-endian hosts) produces exactly the runtime chunk64()'s digits.
+// digitHash()'s unrolled 32-byte path against the general loop's formula, written out here:
+// chunk c's first word is xored with c * k2, a partial chunk is zero-padded, and the length is
+// mixed in last. Keys of 31-33 bytes take the loop, so the formula is checked on both sides.
+#if defined(__SIZEOF_INT128__)
+std::size_t referenceDigitHash(const pstree::ElementKey& key) {
+    constexpr std::uint64_t k0 = 0xa0761d6478bd642fULL, k1 = 0xe7037ed1a0b428dbULL,
+                            k2 = 0x8ebc6af09c88c6e3ULL, k3 = 0x589965cc75374cc3ULL;
+    auto mum = [](std::uint64_t a, std::uint64_t b) {
+        const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+        return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
+    };
+    const std::size_t n = key.size() * sizeof(std::uint16_t);
+    std::vector<unsigned char> bytes((n + 15) / 16 * 16, 0);
+    if (n != 0) std::memcpy(bytes.data(), key.begin(), n);
+    std::uint64_t h = 0;
+    for (std::size_t c = 0; c * 16 < n; ++c) {
+        std::uint64_t w[2];
+        std::memcpy(w, bytes.data() + c * 16, 16);
+        h ^= mum(w[0] ^ k0 ^ (c * k2), w[1] ^ k1);
+    }
+    return static_cast<std::size_t>(mum(h ^ k2, static_cast<std::uint64_t>(n) ^ k3));
+}
+
+void test_digit_hash_matches_reference() {
+    std::uint64_t x = 0x243f6a8885a308d3ULL;
+    for (int i = 0; i < 2000; ++i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        const auto k = pstree::Int64Codec::encode(static_cast<std::int64_t>(x));
+        require(k.digitHash() == referenceDigitHash(k), "digitHash: 16-digit key off the formula");
+        for (std::size_t len : {std::size_t{1}, std::size_t{8}, std::size_t{15}, std::size_t{17},
+                                std::size_t{33}}) {
+            pstree::ElementKey other(len);
+            for (std::size_t d = 0; d < len; ++d) other[d] = static_cast<std::uint16_t>(x >> (d % 48));
+            require(other.digitHash() == referenceDigitHash(other),
+                    "digitHash: " + std::to_string(len) + "-digit key off the formula");
+        }
+    }
+}
+#else
+void test_digit_hash_matches_reference() {}
+#endif
+
 void test_chunk64_fixed_shape_matches_runtime() {
     auto check = [](std::uint64_t v) {
         require(pstree::detail::chunk64<16, 4>(v) == pstree::detail::chunk64(v, 16, 4),
@@ -327,6 +370,7 @@ void test_chunk64_fixed_shape_matches_runtime() {
 
 int main() {
     test_digit_hash();
+    test_digit_hash_matches_reference();
     test_chunk64_fixed_shape_matches_runtime();
     test_default_construction();
     test_sized_construction_is_zero_filled();
