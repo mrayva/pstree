@@ -69,7 +69,34 @@ void test_empty_dims() {
 
 } // namespace
 
+// wordForHash/isSubsetOfWord are the one-word form of addHash/isSubsetOf: same bits, same
+// answers, at every width up to 64.
+void test_word_form_matches_dimsig() {
+    const char* names[] = {"price", "symbol", "exchange", "trade_volume", "a", "bb"};
+    for (std::size_t bits = 4; bits <= 64; ++bits) {
+        for (std::size_t mask = 1; mask < 64; ++mask) {
+            pstree::DimSig sig(bits);
+            std::uint64_t word = 0;
+            for (std::size_t i = 0; i < 6; ++i) {
+                if (mask & (std::size_t{1} << i)) {
+                    sig.add(names[i]);
+                    word |= pstree::DimSig::wordForHash(pstree::DimSig::hashDim(names[i]), bits);
+                }
+            }
+            pstree::DimSig one(bits);
+            one.add(names[mask % 6]);
+            const std::uint64_t oneWord = pstree::DimSig::wordForHash(pstree::DimSig::hashDim(names[mask % 6]), bits);
+            if (one.isSubsetOf(sig) != one.isSubsetOfWord(word) || sig.isSubsetOf(one) != sig.isSubsetOfWord(oneWord) ||
+                !sig.isSubsetOfWord(word)) {
+                require(false, "word form disagrees at " + std::to_string(bits) + " bits, mask " + std::to_string(mask));
+                return;
+            }
+        }
+    }
+}
+
 int main() {
+    test_word_form_matches_dimsig();
     test_same_dims_same_signature();
     test_different_dims_usually_different_signature();
     test_subset_relationship();

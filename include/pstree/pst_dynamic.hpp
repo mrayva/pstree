@@ -1168,6 +1168,9 @@ private:
             schema.type == ValueType::kDecimal ? nullptr : std::make_unique<std::atomic<bool>[]>(kStatSamples);
         std::vector<std::uint64_t> statsSorted;
         double statsPresentFraction = 0.0;
+        // Stored subscriptions whose access predicate is placed in `tree`; zero means a lookup
+        // can produce no candidate, whatever buckets the tree still holds.
+        std::size_t placedSubs = 0;
     };
 
     // Places a stored subscription's access predicate (subPtr->accIdx) in its dimension's tree
@@ -1179,6 +1182,7 @@ private:
         const SubPredicate& accPred = subPtr->sub.predicates.at(accIdx);
         DimensionIndex& dim = dimensions_.at(accPred.attr);
         std::vector<std::string> subDims = detail::dimSigDimensions(subPtr->sub);
+        ++dim.placedSubs;
 
         auto lowLevel = buildLowLevel(dim, accPred);
         std::vector<LeafNode*> leafNodes = applyLowLevel(dim, lowLevel, /*insert=*/true);
@@ -1253,7 +1257,7 @@ private:
         for (auto& p : lowLevel) {
             dim.tree.reclaim(p);
         }
-
+        --dim.placedSubs;
     }
 
     // Order-preserving 64-bit sample key for `v` on `dim` (strings: a hash, equality only).
@@ -1302,6 +1306,26 @@ private:
         }
         --countdown;
         return false;
+    }
+
+    // Starts loading a candidate group's first entries while the scan goes on, so
+    // walkCandidates() finds them in cache: groups sit wherever the heap put them, and that
+    // miss was most of the walk's time at high fan-out.
+    static void prefetchGroup(const std::vector<GroupEntry>& ids) noexcept {
+#if defined(__GNUC__)
+        __builtin_prefetch(ids.data());
+#else
+        (void)ids;
+#endif
+    }
+
+    // An event's dimension signature wider than one word - see scanCandidates().
+    [[gnu::noinline]] DimSig wideEventSig(std::span<const Value*> indexed, std::size_t dimSigLen) const {
+        DimSig sig(dimSigLen);
+        for (std::size_t i = 0; i < indexed.size(); ++i) {
+            if (indexed[i] != nullptr) sig.addHash(dimsByIndex_[i]->nameHash);
+        }
+        return sig;
     }
 
     // Out of line: runs for one event in statsSampleInterval(), off the per-event path. Raw
@@ -1463,7 +1487,11 @@ private:
     };
 
     struct CandidateScan {
-        std::vector<const std::vector<GroupEntry>*> candidateGroups;
+        // Each group's entries as a span, taken while scanCandidates() already has the vector's
+        // header in cache for its size - walkCandidates() then reads only the entries. Holding
+        // the vector itself made the walk load that header again per group, a cache miss that
+        // dominated its time at high fan-out.
+        std::vector<std::span<const GroupEntry>> candidateGroups;
         std::size_t idUpperBound = 0;
     };
 
@@ -1551,23 +1579,25 @@ private:
 
         // The event's dimension signature depends only on which dimensions are present and on
         // the leaf's DimSigLen (= bit width) - built lazily, once per distinct width, from the
-        // precomputed name hashes. It used to be rebuilt (re-hashing every attribute name, plus
-        // a heap allocation) for every single leaf matchPoint() returned.
-        // Two most recently used widths, replaced round-robin: leaves under one dimension's tree
-        // mostly share a width, so this nearly always hits.
-        std::optional<DimSig> sigCache[2];
+        // precomputed name hashes, and kept for the two most recently used widths (leaves under
+        // one dimension's tree mostly share one, so this nearly always hits). A width fits one
+        // 64-bit word unless a leaf holds ~2^62 subscriptions (growThreshold), so the cache is
+        // plain words - it used to hold two std::optional<DimSig>, 160 bytes zeroed per event.
+        // Wider signatures take wideEventSig(), built per leaf.
+        std::uint64_t sigWord[2] = {0, 0};
+        std::size_t sigLen[2] = {0, 0}; // 0: empty (widths start at kInitialDimSigLen)
         std::size_t sigNext = 0;
-        auto eventSigFor = [&](std::size_t dimSigLen) -> const DimSig& {
-            for (auto& c : sigCache) {
-                if (c && c->numBits() == dimSigLen) return *c;
-            }
-            auto& slot = sigCache[sigNext];
-            sigNext ^= 1;
-            slot.emplace(dimSigLen);
+        auto eventSigWord = [&](std::size_t dimSigLen) -> std::uint64_t {
+            if (sigLen[0] == dimSigLen) return sigWord[0];
+            if (sigLen[1] == dimSigLen) return sigWord[1];
+            std::uint64_t word = 0;
             for (std::size_t i = 0; i < indexed.size(); ++i) {
-                if (indexed[i] != nullptr) slot->addHash(dimsByIndex_[i]->nameHash);
+                if (indexed[i] != nullptr) word |= DimSig::wordForHash(dimsByIndex_[i]->nameHash, dimSigLen);
             }
-            return *slot;
+            sigLen[sigNext] = dimSigLen;
+            sigWord[sigNext] = word;
+            sigNext ^= 1;
+            return word;
         };
 
         // Walk each present dimension's tree exactly once (matchPoint() is a real tree
@@ -1582,8 +1612,9 @@ private:
             if (indexed[i] == nullptr) continue;
             const DimensionIndex& dim = *dimsByIndex_[i];
             // No subscription is indexed on this dimension: nothing to encode or walk. Its value
-            // stays in `indexed` for the full check and the event's dimension signature.
-            if (dim.tree.empty()) continue;
+            // stays in `indexed` for the full check and the event's dimension signature. A count
+            // in the DimensionIndex already being read - PSTree::empty() would touch its root.
+            if (dim.placedSubs == 0) continue;
             ElementKey key = detail::encodeValue(*indexed[i], dim.schema);
             // A point can be covered by several buckets at once (an equality bucket plus any
             // number of ancestor range markers along its path - see ps_tree.hpp's
@@ -1591,10 +1622,21 @@ private:
             dim.tree.forEachMatchingLeaf(key, [&](LeafNode* leaf) {
                 if (leaf->userData == nullptr) return; // no subscription ever attached to this bucket
                 const LeafGroupState& state = *static_cast<LeafGroupState*>(leaf->userData);
-                const DimSig& eventSig = eventSigFor(state.dimSigLen);
+                if (state.dimSigLen <= 64) [[likely]] {
+                    const std::uint64_t eventSig = eventSigWord(state.dimSigLen);
+                    for (auto& [groupSig, ids] : state.groups) {
+                        if (!groupSig.isSubsetOfWord(eventSig)) continue; // group needs a dimension this event doesn't have
+                        scan.candidateGroups.emplace_back(ids.data(), ids.size());
+                        prefetchGroup(ids);
+                        scan.idUpperBound += ids.size();
+                    }
+                    return;
+                }
+                const DimSig eventSig = wideEventSig(indexed, state.dimSigLen);
                 for (auto& [groupSig, ids] : state.groups) {
-                    if (!groupSig.isSubsetOf(eventSig)) continue; // group needs a dimension this event doesn't have
-                    scan.candidateGroups.push_back(&ids);
+                    if (!groupSig.isSubsetOf(eventSig)) continue;
+                    scan.candidateGroups.emplace_back(ids.data(), ids.size());
+                    prefetchGroup(ids);
                     scan.idUpperBound += ids.size();
                 }
             });
@@ -1610,8 +1652,8 @@ private:
     template <typename Visit>
     void walkCandidates(const CandidateScan& scan, std::span<const Value*> indexed,
                          Visit&& visit) const {
-        for (const auto* ids : scan.candidateGroups) {
-            for (auto& entry : *ids) {
+        for (std::span<const GroupEntry> ids : scan.candidateGroups) {
+            for (const GroupEntry& entry : ids) {
                 // Fast path: a single-predicate subscription whose sole predicate IS the
                 // (skippable) access predicate is fully proven by matchPoint()'s own tree
                 // walk alone - reached with ZERO dereference into subPtr/subscriptions_ at

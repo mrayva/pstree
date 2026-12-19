@@ -231,6 +231,16 @@ by the redesign; briefly, on the now-superseded original design:
 
 ### PSTDynamic (Phase 2) - see `pst_dynamic.hpp`'s own file-level comment for full detail
 
+- **Match-path layout.** An event's dimension signature is a plain 64-bit word (widths past 64
+  bits would need ~2^62 subscriptions on one leaf; a general path remains), so nothing is zeroed
+  per event - the old two-entry `std::optional<DimSig>` cache was 160 bytes of `rep stos` on every
+  match. A dimension with no placed subscription is skipped by a count, not by reading its tree's
+  root. Tree nodes hold their children and ge/le markers in `FlatDigitMap`s (sorted, contiguous,
+  first two entries inline) instead of `std::map`s. The candidate list keeps each group's entries
+  as a span and prefetches them while scanning: where those vectors sit on the heap decides
+  whether the walk misses, and without the prefetch the node-layout change alone cost ~5% at high
+  fan-out just by moving them. On nats_sidecar's pipeline bench these took +3.8% to +8.0% over the
+  previous build, every workload.
 - **The access predicate is chosen by measured selectivity once events have been seen.** The
   paper's static operator ranking can't tell `price < 2` from `volume >= 1000`, and puts a
   4-valued equality ahead of a range that matches 0.1% of events - yet every subscription in the

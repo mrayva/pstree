@@ -20,6 +20,9 @@
 // `matchPair(v)->predCounter` single-leaf read.
 
 #include <cstdint>
+#include <iterator>
+#include <map>
+#include <random>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -366,7 +369,50 @@ void test_empty_tracks_buckets() {
     require(tree.empty(), "empty: one-sided range reclaimed");
 }
 
+// FlatDigitMap against std::map under random inserts, lookups and erases, across the
+// inline-to-heap boundary and at radix 257 (the string codec's).
+void test_flat_digit_map_matches_std_map() {
+    std::mt19937 rng(7);
+    for (std::uint32_t radix : {2u, 16u, 257u}) {
+        for (int round = 0; round < 200; ++round) {
+            pstree::FlatDigitMap<int*> flat;
+            std::map<std::uint16_t, int*> ref;
+            int dummy[512];
+            for (int op = 0; op < 60; ++op) {
+                auto k = static_cast<std::uint16_t>(rng() % radix);
+                if (rng() % 3 != 0) {
+                    flat[k] = &dummy[k];
+                    ref[k] = &dummy[k];
+                } else if (auto it = flat.find(k); it != flat.end()) {
+                    flat.erase(it);
+                    ref.erase(k);
+                }
+                auto q = static_cast<std::uint16_t>(rng() % radix);
+                const auto& cflat = flat;
+                auto lb = cflat.lower_bound(q);
+                auto ub = cflat.upper_bound(q);
+                auto rlb = ref.lower_bound(q);
+                auto rub = ref.upper_bound(q);
+                bool ok = flat.size() == ref.size() &&
+                          std::distance(cflat.begin(), lb) == std::distance(ref.begin(), rlb) &&
+                          std::distance(cflat.begin(), ub) == std::distance(ref.begin(), rub) &&
+                          (flat.find(q) == flat.end()) == (ref.find(q) == ref.end());
+                auto rit = ref.begin();
+                for (const auto& [key, val] : flat) {
+                    ok = ok && rit != ref.end() && rit->first == key && rit->second == val;
+                    ++rit;
+                }
+                if (!ok) {
+                    require(false, "FlatDigitMap diverged from std::map at radix " + std::to_string(radix));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_flat_digit_map_matches_std_map();
     test_empty_tracks_buckets();
     test_section_4_4_dynamic_adjustment();
     test_matchpoint_membership_via_overlapping_ranges();

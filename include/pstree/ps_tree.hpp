@@ -56,7 +56,7 @@
 //     (child hi[lcaLevel]) gets the LE-style decomposition, symmetrically.
 //   - MatchPoint(val): hashmap lookup for exact equality, plus a walk of val's digit path
 //     collecting every geMarkers entry with threshold <= val[level] and every leMarkers entry
-//     with threshold >= val[level] (both a std::map prefix/suffix scan via upper_bound/
+//     with threshold >= val[level] (both a sorted prefix/suffix scan via upper_bound/
 //     lower_bound, not a linear scan) and any boundedMarkers match (linear scan - see the
 //     residual-debt note below) at every node visited; stops descending once p[val[level]]
 //     doesn't exist (nothing deeper could apply on this exact path - no node was ever created
@@ -95,16 +95,14 @@
 // becomes reachable or performance-critical, this is the place that would need its own
 // interval-augmented structure (the same canonical-decomposition idea, one level deeper).
 //
-// `p[]` (child links) is a std::map<uint16_t,InnerNode*> uniformly for now (a dense
-// vector-per-radix hybrid for the small-radix numeric types, keeping the sparse map only for
-// the string codec's radix-257 nodes, is real follow-up work - not required for correctness or
-// for fixing the measured problem, since even a plain sorted map is already O(log(children at
-// this node)) instead of the OLD design's O(leaves) blowup).
+// A node's child links and ge/le markers are FlatDigitMaps (below): sorted, contiguous, with the
+// first two entries inside the node itself. They used to be std::maps - one heap allocation per
+// entry, so the match walk took a cache miss for every marker it visited and every child it
+// followed. Numeric dimensions have radix 16, so a node holds at most 16 of each.
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -142,10 +140,93 @@ struct LeafNode {
     void* userData = nullptr;
 };
 
+// A sorted digit -> pointer map in one contiguous array: the first kInline entries live inside
+// the map itself (so inside its InnerNode), more move to the heap. The subset of std::map's
+// interface PSTree uses. Insertion and erase shift entries, so - unlike std::map - a reference
+// or iterator is invalidated by any later insertion or erase in the same map; PSTree only ever
+// holds one across changes to OTHER nodes' maps. Not copyable or movable (nodes never move).
+template <typename T>
+class FlatDigitMap {
+public:
+    using value_type = std::pair<std::uint16_t, T>;
+    using iterator = value_type*;
+    using const_iterator = const value_type*;
+
+    FlatDigitMap() noexcept = default;
+    FlatDigitMap(const FlatDigitMap&) = delete;
+    FlatDigitMap& operator=(const FlatDigitMap&) = delete;
+    ~FlatDigitMap() {
+        if (data_ != inline_) delete[] data_;
+    }
+
+    bool empty() const noexcept { return size_ == 0; }
+    std::size_t size() const noexcept { return size_; }
+    iterator begin() noexcept { return data_; }
+    iterator end() noexcept { return data_ + size_; }
+    const_iterator begin() const noexcept { return data_; }
+    const_iterator end() const noexcept { return data_ + size_; }
+
+    // First entry with key >= k / key > k. Linear: a node holds at most a radix's worth of
+    // entries (16 for numeric dimensions), and a scan of contiguous keys beats a binary search
+    // at that size.
+    const_iterator lower_bound(std::uint16_t k) const noexcept {
+        const_iterator it = begin();
+        while (it != end() && it->first < k) ++it;
+        return it;
+    }
+    const_iterator upper_bound(std::uint16_t k) const noexcept {
+        const_iterator it = begin();
+        while (it != end() && it->first <= k) ++it;
+        return it;
+    }
+    iterator lower_bound(std::uint16_t k) noexcept { return const_cast<iterator>(std::as_const(*this).lower_bound(k)); }
+
+    const_iterator find(std::uint16_t k) const noexcept {
+        const_iterator it = lower_bound(k);
+        return (it != end() && it->first == k) ? it : end();
+    }
+    iterator find(std::uint16_t k) noexcept { return const_cast<iterator>(std::as_const(*this).find(k)); }
+
+    // The value for `k`, value-initialized (nullptr) and inserted in order if absent.
+    T& operator[](std::uint16_t k) {
+        iterator it = lower_bound(k);
+        if (it != end() && it->first == k) return it->second;
+        const std::size_t at = static_cast<std::size_t>(it - begin());
+        if (size_ == capacity_) grow();
+        for (std::size_t i = size_; i > at; --i) data_[i] = data_[i - 1];
+        data_[at] = value_type{k, T{}};
+        ++size_;
+        return data_[at].second;
+    }
+
+    iterator erase(iterator pos) noexcept {
+        for (iterator it = pos; it + 1 != end(); ++it) *it = *(it + 1);
+        --size_;
+        return pos;
+    }
+
+private:
+    static constexpr std::uint32_t kInline = 2;
+
+    void grow() {
+        const std::uint32_t cap = capacity_ * 2;
+        auto* bigger = new value_type[cap];
+        for (std::uint32_t i = 0; i < size_; ++i) bigger[i] = data_[i];
+        if (data_ != inline_) delete[] data_;
+        data_ = bigger;
+        capacity_ = cap;
+    }
+
+    value_type* data_ = inline_;
+    std::uint32_t size_ = 0;
+    std::uint32_t capacity_ = kInline;
+    value_type inline_[kInline];
+};
+
 struct InnerNode {
-    std::map<std::uint16_t, InnerNode*> p;                                        // child nodes, by digit
-    std::map<std::uint16_t, LeafNode*> geMarkers;                                 // threshold -> bucket: "digit >= threshold" covers
-    std::map<std::uint16_t, LeafNode*> leMarkers;                                 // threshold -> bucket: "digit <= threshold" covers
+    FlatDigitMap<InnerNode*> p;                                                   // child nodes, by digit
+    FlatDigitMap<LeafNode*> geMarkers;                                            // threshold -> bucket: "digit >= threshold" covers
+    FlatDigitMap<LeafNode*> leMarkers;                                            // threshold -> bucket: "digit <= threshold" covers
     std::vector<std::tuple<std::uint16_t, std::uint16_t, LeafNode*>> boundedMarkers; // {lo, hi, bucket}: "lo <= digit <= hi" covers
 };
 
@@ -357,7 +438,7 @@ private:
         return it->second;
     }
 
-    static LeafNode* decrementBucket(std::map<std::uint16_t, LeafNode*>& markers, std::uint16_t threshold) {
+    static LeafNode* decrementBucket(FlatDigitMap<LeafNode*>& markers, std::uint16_t threshold) {
         auto it = markers.find(threshold);
         if (it == markers.end() || it->second->predCounter == 0) {
             throw std::logic_error(
@@ -611,7 +692,7 @@ private:
     // predCounter has reached zero - i.e. no predicate, from this delete or any other still-live
     // one, references it anymore. A missing threshold is silently ignored (see reclaim()'s own
     // tolerance note).
-    void freeMarkerIfZero(std::map<std::uint16_t, LeafNode*>& markers, std::uint16_t threshold) {
+    void freeMarkerIfZero(FlatDigitMap<LeafNode*>& markers, std::uint16_t threshold) {
         auto it = markers.find(threshold);
         if (it == markers.end()) return;
         if (it->second->predCounter != 0) return;

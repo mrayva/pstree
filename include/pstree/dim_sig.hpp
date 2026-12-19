@@ -56,6 +56,23 @@ public:
         }
     }
 
+    // The bits addHash(full) sets, as one word, for a signature of numBits <= 64 bits - lets a
+    // caller build a one-word signature without constructing a DimSig.
+    static std::uint64_t wordForHash(std::uint64_t full, std::size_t numBits) {
+        std::uint32_t h1 = static_cast<std::uint32_t>(full);
+        std::uint32_t h2 = static_cast<std::uint32_t>(full >> 32) | 1u;
+        std::uint64_t word = 0;
+        for (int i = 0; i < kNumHashes; ++i) {
+            std::uint64_t combined = static_cast<std::uint64_t>(h1) + static_cast<std::uint64_t>(i) * h2;
+            word |= std::uint64_t{1} << (combined % numBits);
+        }
+        return word;
+    }
+
+    // isSubsetOf() against a one-word signature (see wordForHash); this signature must be
+    // numBits() <= 64 too.
+    bool isSubsetOfWord(std::uint64_t other) const { return (inline_[0] & ~other) == 0; }
+
     // True iff every bit set in `this` is also set in `other` - i.e. `this` is a
     // (Bloom-filter-approximate) subset of `other`. Used both ways in this codebase: a
     // group's own dimension signature must be a subset of an event's (Algorithm 5, line 8),
