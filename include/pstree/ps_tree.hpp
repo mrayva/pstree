@@ -225,8 +225,12 @@ public:
     // dimension saved).
     template <typename Visit>
     void forEachMatchingLeaf(const ElementKey& val, Visit&& visit) const {
-        auto eqIt = equality_.find(val);
-        if (eqIt != equality_.end()) visit(eqIt->second);
+        // No equality bucket at all - common for a dimension only ranges reference: skip
+        // hashing the key for a lookup that cannot hit.
+        if (!equality_.empty()) {
+            auto eqIt = equality_.find(val);
+            if (eqIt != equality_.end()) visit(eqIt->second);
+        }
 
         const InnerNode* node = root_;
         for (std::size_t level = 0; level < val.size() && node != nullptr; ++level) {
@@ -241,6 +245,15 @@ public:
             auto childIt = node->p.find(d);
             node = (childIt != node->p.end()) ? childIt->second : nullptr;
         }
+    }
+
+    // True when forEachMatchingLeaf() can visit nothing for any key: no equality bucket, and the
+    // root has no child and no marker. Conservative - buckets deletePredicate() emptied but
+    // reclaim() hasn't freed yet still count - so skipping a walk when this holds never
+    // changes what a lookup reports.
+    bool empty() const noexcept {
+        return equality_.empty() && root_->p.empty() && root_->geMarkers.empty() &&
+               root_->leMarkers.empty() && root_->boundedMarkers.empty();
     }
 
     // Decrements predCounter on every bucket `pred` covers (throwing, not silently

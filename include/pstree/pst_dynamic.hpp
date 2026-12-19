@@ -176,6 +176,7 @@ public:
     }
 
     std::int64_t lookupForSearch(std::string_view s) const {
+        if (ids_.empty()) return kSentinel; // no predicate references this dimension: skip the hash
         auto it = ids_.find(s);
         return it != ids_.end() ? it->second.id : kSentinel;
     }
@@ -1268,6 +1269,9 @@ private:
         for (std::size_t i = 0; i < indexed.size(); ++i) {
             if (indexed[i] == nullptr) continue;
             const DimensionIndex& dim = *dimsByIndex_[i];
+            // No subscription is indexed on this dimension: nothing to encode or walk. Its value
+            // stays in `indexed` for the full check and the event's dimension signature.
+            if (dim.tree.empty()) continue;
             ElementKey key = detail::encodeValue(*indexed[i], dim.schema);
             // A point can be covered by several buckets at once (an equality bucket plus any
             // number of ancestor range markers along its path - see ps_tree.hpp's

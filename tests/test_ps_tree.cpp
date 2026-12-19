@@ -332,7 +332,42 @@ void test_reclaim_is_idempotent_and_tolerates_already_freed_state() {
 
 } // namespace
 
+// empty() - "a lookup can visit nothing" - across a tree's life: a fresh tree, one with an
+// equality bucket only, one with range markers only, a deleted-but-not-reclaimed predicate (still
+// not empty: its buckets are still there), and after reclaim() (empty again).
+void test_empty_tracks_buckets() {
+    pstree::PSTree tree(pstree::Int64Codec::shape());
+    require(tree.empty(), "empty: fresh tree");
+
+    pstree::Predicate eq;
+    eq.op = pstree::Op::kEq;
+    eq.vals0 = pstree::Int64Codec::encode(42);
+    tree.insertPredicate(eq);
+    require(!tree.empty(), "empty: equality bucket");
+    tree.deletePredicate(eq);
+    require(!tree.empty(), "empty: deleted but not reclaimed");
+    tree.reclaim(eq);
+    require(tree.empty(), "empty: equality bucket reclaimed");
+
+    tree.insertPredicate(betweenInt(10, 1000));
+    require(!tree.empty(), "empty: range markers");
+    require(sumCoverage(tree, 500) == 1, "empty: range still matches");
+    tree.deletePredicate(betweenInt(10, 1000));
+    tree.reclaim(betweenInt(10, 1000));
+    require(tree.empty(), "empty: range reclaimed");
+
+    pstree::Predicate ge;
+    ge.op = pstree::Op::kGe;
+    ge.vals0 = pstree::Int64Codec::encode(-5);
+    tree.insertPredicate(ge);
+    require(!tree.empty(), "empty: one-sided range");
+    tree.deletePredicate(ge);
+    tree.reclaim(ge);
+    require(tree.empty(), "empty: one-sided range reclaimed");
+}
+
 int main() {
+    test_empty_tracks_buckets();
     test_section_4_4_dynamic_adjustment();
     test_matchpoint_membership_via_overlapping_ranges();
     test_single_predicate_round_trips_int64();

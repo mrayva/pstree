@@ -995,7 +995,46 @@ void test_match_subscription_indexed_skipping_access_predicate() {
 
 } // namespace
 
+// A dimension no subscription is indexed on is never walked (its tree is empty), and a string
+// dimension no predicate value references is never looked up - but the event's values on them
+// must still reach the full check of subscriptions that use those dimensions in other
+// predicates, and their presence must still count for `is null`.
+void test_unindexed_dimensions_still_checked() {
+    using pstree::CmpOp;
+    pstree::PSTDynamic pstd({{"a", pstree::ValueType::kInteger},
+                             {"b", pstree::ValueType::kFloat},
+                             {"name", pstree::ValueType::kString},
+                             {"tag", pstree::ValueType::kString}});
+    // Indexed on a (equality ranks first); b, name and tag only take part in the full check.
+    pstd.insertSubscription({1, {P("a", CmpOp::kEq, {std::int64_t{5}}), P("b", CmpOp::kGt, {3.0})}});
+    pstd.insertSubscription({2, {P("a", CmpOp::kEq, {std::int64_t{5}}),
+                                 P("name", CmpOp::kNe, {pstree::Value(std::string("x"))})}});
+    // tag: no predicate value at all, so its intern table stays empty.
+    pstd.insertSubscription({3, {P("a", CmpOp::kEq, {std::int64_t{5}}), P("tag", CmpOp::kIsNull, {})}});
+
+    auto match = [&](pstree::Event e) {
+        auto m = pstd.matchEvent(e);
+        std::sort(m.begin(), m.end());
+        return m;
+    };
+    using V = std::vector<std::uint64_t>;
+    require(match({{"a", std::int64_t{5}}, {"b", 4.0}, {"name", std::string("y")}}) == V{1, 2, 3},
+            "unindexed: all three match");
+    require(match({{"a", std::int64_t{5}}, {"b", 2.0}, {"name", std::string("x")}}) == V{3},
+            "unindexed: b and name values checked");
+    require(match({{"a", std::int64_t{5}}, {"b", 4.0}, {"tag", std::string("t")}}) == V{1},
+            "unindexed: tag present, sub 3 out; name absent, sub 2 out");
+    require(match({{"a", std::int64_t{6}}, {"b", 4.0}}).empty(), "unindexed: a decides");
+
+    pstree::IndexedEvent ie = {{0, pstree::Value(std::int64_t{5})}, {1, pstree::Value(4.0)},
+                               {3, pstree::Value(std::string("t"))}};
+    auto m = pstd.matchIndexedEvent(ie);
+    require(m == V{1}, "unindexed: IndexedEvent agrees");
+    require(pstd.matchIndexedEventCount(ie) == 1, "unindexed: count agrees");
+}
+
 int main() {
+    test_unindexed_dimensions_still_checked();
     test_select_acc_pred_matches_paper();
     test_select_acc_pred_prefers_higher_cardinality_dimension();
     test_delete_uses_stored_access_predicate_not_a_recomputed_one();
