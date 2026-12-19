@@ -1263,7 +1263,36 @@ void test_measured_selectivity_differential() {
     require(pstd.matchEvent(randEvent()).empty(), "differential: empty after deleting all");
 }
 
+// At the default interval, the first kMinSampledEvents events are all sampled - the first
+// reselection is due after that many events, not interval times as many - then one in the
+// interval.
+void test_measured_selectivity_warm_up() {
+    using pstree::CmpOp;
+    using S = std::string;
+    pstree::PSTDynamic pstd(statsSchema());
+    require(pstd.statsSampleInterval() == pstree::PSTDynamic::kDefaultStatsSampleInterval, "warm-up: default interval");
+    pstd.insertSubscription({1, {P("sym", CmpOp::kEq, {pstree::Value(S("S1"))}), P("price", CmpOp::kGt, {99.0})}});
+    const auto warm = static_cast<int>(pstree::PSTDynamic::kMinSampledEvents);
+    for (int i = 0; i < warm - 1; ++i) pstd.matchEvent(statsEvent(i, true));
+    require(pstd.sampledEventCount() == pstree::PSTDynamic::kMinSampledEvents - 1, "warm-up: every event sampled");
+    require(!pstd.reselectDue(), "warm-up: not due one event early");
+    pstd.matchEvent(statsEvent(warm - 1, true));
+    require(pstd.reselectDue(), "warm-up: due after kMinSampledEvents events");
+    require(pstd.reselectAccessPredicates() == 1 && pstd.accessPredicateIndex(1) == 1u,
+            "warm-up: first pass moves sym = S1 -> price > 99");
+    const int interval = static_cast<int>(pstd.statsSampleInterval());
+    for (int i = 0; i < 10 * interval; ++i) pstd.matchEvent(statsEvent(i, true));
+    const auto after = pstd.sampledEventCount() - pstree::PSTDynamic::kMinSampledEvents;
+    require(after >= 9 && after <= 11, "warm-up over: one event in the interval, got " + std::to_string(after));
+
+    pstree::PSTDynamic off(statsSchema());
+    off.setStatsSampleInterval(0);
+    for (int i = 0; i < 300; ++i) off.matchEvent(statsEvent(i, true));
+    require(off.sampledEventCount() == 0, "warm-up: interval 0 still samples nothing");
+}
+
 int main() {
+    test_measured_selectivity_warm_up();
     test_measured_selectivity_estimates();
     test_measured_selectivity_chooses_and_reselects();
     test_measured_selectivity_differential();

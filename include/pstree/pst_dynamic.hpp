@@ -259,7 +259,12 @@ inline KeyShape shapeFor(const AttrSchema& schema) {
 // kInteger are representationally identical, sharing Int64Codec. For kDecimal, `v` MUST already
 // hold an Int256 rescaled to schema.decimalScale (see AttrSchema::decimalScale's own comment) -
 // this function doesn't rescale, it only encodes.
-inline ElementKey encodeValue(const Value& v, const AttrSchema& schema) {
+//
+// Always inlined, with the Int64/Double encoders it calls: it runs once per event per walked
+// dimension, and whether GCC inlined it on its own flipped with unrelated edits to
+// scanCandidates() - out of line it cost ~8% of match time on the sidecar's msgpack bench
+// (avg_match 0.039 -> 0.043 us); forcing only this level moved the call to DoubleCodec::encode.
+PSTREE_ALWAYS_INLINE ElementKey encodeValue(const Value& v, const AttrSchema& schema) {
     switch (schema.type) {
         case ValueType::kBoolean: return BoolCodec::encode(std::get<bool>(v));
         case ValueType::kInteger:
@@ -613,9 +618,9 @@ public:
     // cluster at the tails of the distribution, so subscription literals can't stand in for the
     // data; events are sampled instead.
     //
-    // One event in statsSampleInterval() per matching thread has each schema attribute value
-    // recorded into its dimension's ring of the kStatSamples most recent values (an
-    // order-preserving 64-bit key, or a hash for strings). insertSubscription() and
+    // The first kMinSampledEvents events, then one in statsSampleInterval() per matching thread,
+    // have each schema attribute value recorded into its dimension's ring of the kStatSamples
+    // most recent values (an order-preserving 64-bit key, or a hash for strings). insertSubscription() and
     // reselectAccessPredicates() snapshot the rings (sorted) at most once per
     // kStatsRefreshEvents newly sampled events, and estimateMatchFraction() reads that snapshot.
     // Subscriptions inserted before enough events were seen keep their static choice until a
@@ -634,7 +639,11 @@ public:
 
     // 0 disables sampling: every choice stays on the static ranking. Not thread-safe with
     // concurrent matching; set it before events flow.
-    void setStatsSampleInterval(std::uint32_t interval) noexcept { statsSampleInterval_ = interval; }
+    void setStatsSampleInterval(std::uint32_t interval) noexcept {
+        statsSampleInterval_ = interval;
+        const bool warm = sampledEvents_.n.load(std::memory_order_relaxed) < kMinSampledEvents;
+        activeSampleInterval_.store(interval != 0 && warm ? 1 : interval, std::memory_order_relaxed);
+    }
     std::uint32_t statsSampleInterval() const noexcept { return statsSampleInterval_; }
     std::uint64_t sampledEventCount() const noexcept { return sampledEvents_.n.load(std::memory_order_relaxed); }
 
@@ -1298,7 +1307,7 @@ private:
     // threads.
     bool takeStatsSample() const noexcept {
         static thread_local std::uint32_t countdown = 0;
-        const std::uint32_t interval = statsSampleInterval_;
+        const std::uint32_t interval = activeSampleInterval_.load(std::memory_order_relaxed);
         if (interval == 0) return false;
         if (countdown == 0 || countdown >= interval) {
             countdown = interval - 1;
@@ -1344,6 +1353,7 @@ private:
     // for the attributes the event lacks. keys[i] is dimension i's sample key, if present.
     void recordSample(std::span<const std::optional<std::uint64_t>> keys) const noexcept {
         const std::uint64_t n = sampledEvents_.n.fetch_add(1, std::memory_order_relaxed);
+        if (n + 1 == kMinSampledEvents) activeSampleInterval_.store(statsSampleInterval_, std::memory_order_relaxed);
         const std::size_t slot = static_cast<std::size_t>(n % kStatSamples);
         for (std::size_t i = 0; i < keys.size(); ++i) {
             const DimensionIndex& dim = *dimsByIndex_[i];
@@ -1866,6 +1876,12 @@ private:
 
     // Measured selectivity - see the comment above kStatSamples.
     std::uint32_t statsSampleInterval_ = kDefaultStatsSampleInterval;
+    // The interval takeStatsSample() applies: 1 until kMinSampledEvents events are sampled, so
+    // estimates (and the first reselection) are ready after that many events instead of
+    // statsSampleInterval() times as many - ~15,600 at the default, all matched on static
+    // choices before - then statsSampleInterval(). Written once (by recordSample), read per
+    // event in place of statsSampleInterval_, so warm-up adds nothing to the per-event check.
+    mutable std::atomic<std::uint32_t> activeSampleInterval_{1};
     // The one counter matching threads write (once per sampled event), alone on its cache line
     // so those writes never invalidate the read-only state every match reads.
     struct alignas(64) SampleCounter {

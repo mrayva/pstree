@@ -40,6 +40,14 @@
 
 #include "pstree/int256.hpp"
 
+// Forces inlining on the per-event encode path, where GCC's own choice flipped with unrelated
+// edits (see pst_dynamic.hpp's encodeValue).
+#if defined(__GNUC__)
+#define PSTREE_ALWAYS_INLINE [[gnu::always_inline]] inline
+#else
+#define PSTREE_ALWAYS_INLINE inline
+#endif
+
 namespace pstree {
 
 // One decomposed value: a fixed-length sequence of element indices, one per tree level,
@@ -326,7 +334,7 @@ inline ElementKey chunk64(std::uint64_t key, std::size_t chunks, std::size_t bit
 // goes further on x86-64: all 16 digits come out of a few SSE2 instructions instead of a
 // shift-and-mask loop that, with its zero-fill, was most of the cost of encoding a value.
 template <std::size_t Chunks, std::size_t BitsPerChunk>
-inline ElementKey chunk64(std::uint64_t key) {
+PSTREE_ALWAYS_INLINE ElementKey chunk64(std::uint64_t key) {
     static_assert(BitsPerChunk >= 1 && BitsPerChunk <= 16 && Chunks * BitsPerChunk <= 64);
     constexpr std::uint64_t kMask = (std::uint64_t{1} << BitsPerChunk) - 1;
     auto digit = [key](std::size_t i) -> std::uint64_t {
@@ -421,7 +429,7 @@ struct Int64Codec {
 
     static KeyShape shape() { return KeyShape{std::vector<std::uint32_t>(kChunks, 1u << kBitsPerChunk)}; }
 
-    static ElementKey encode(std::int64_t v) {
+    PSTREE_ALWAYS_INLINE static ElementKey encode(std::int64_t v) {
         // XOR the sign bit: negative numbers (top bit 1) become < positive numbers (top
         // bit 0) once viewed as unsigned, and two's complement ordering is already
         // monotonic within each sign, so only the sign bit itself needs flipping.
@@ -441,17 +449,20 @@ struct DoubleCodec {
     static constexpr std::size_t kChunks = 16;
     static constexpr std::size_t kBitsPerChunk = 4;
 
+    // Out of line, so encode() stays small enough to inline.
+    [[noreturn]] [[gnu::noinline]] [[gnu::cold]] static void throwNaN() {
+        throw std::invalid_argument("pstree::DoubleCodec: NaN has no total order, cannot be encoded");
+    }
+
     static KeyShape shape() { return KeyShape{std::vector<std::uint32_t>(kChunks, 1u << kBitsPerChunk)}; }
 
-    static ElementKey encode(double v) {
+    PSTREE_ALWAYS_INLINE static ElementKey encode(double v) {
         // NaN has no well-defined position in a total order (IEEE-754 says NaN compares
         // unequal, unordered, to everything including itself) - PS-Tree's whole model
         // depends on a total order existing, so rather than silently encode NaN's bit
         // pattern as if it were an ordinary sortable value (which would put it somewhere
         // arbitrary and wrong), reject it clearly at the boundary.
-        if (std::isnan(v)) {
-            throw std::invalid_argument("pstree::DoubleCodec: NaN has no total order, cannot be encoded");
-        }
+        if (std::isnan(v)) [[unlikely]] throwNaN();
         // -0.0 and +0.0 compare equal under IEEE-754 (v == 0.0 is true for both), but have
         // DIFFERENT bit patterns (sign bit differs) - without this normalization they'd
         // encode to different keys, so a predicate inserted against +0.0 would silently

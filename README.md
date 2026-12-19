@@ -244,8 +244,9 @@ by the redesign; briefly, on the now-superseded original design:
 - **The access predicate is chosen by measured selectivity once events have been seen.** The
   paper's static operator ranking can't tell `price < 2` from `volume >= 1000`, and puts a
   4-valued equality ahead of a range that matches 0.1% of events - yet every subscription in the
-  bucket an event reaches costs a full predicate check. PSTDynamic samples one event in 61 per
-  matching thread into a per-attribute ring of the last 1024 values, and estimates each
+  bucket an event reaches costs a full predicate check. PSTDynamic samples every event until 256
+  have been (so the first estimates and reselection come after 256 events, not ~15,600), then one
+  event in 61 per matching thread into a per-attribute ring of the last 1024 values, and estimates each
   predicate's match fraction (presence times the share of sampled values that satisfy it) from a
   sorted snapshot. Subscription literals can't stand in for the data: alert thresholds cluster at
   the tails. Once 256 events are sampled, `insertSubscription()` picks the predicate with the
