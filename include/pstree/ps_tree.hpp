@@ -111,6 +111,7 @@
 #include <string_view>
 #include <vector>
 
+#include "pstree/flat_hash_map.hpp"
 #include "pstree/order_key.hpp"
 
 namespace pstree {
@@ -308,10 +309,7 @@ public:
     void forEachMatchingLeaf(const ElementKey& val, Visit&& visit) const {
         // No equality bucket at all - common for a dimension only ranges reference: skip
         // hashing the key for a lookup that cannot hit.
-        if (!equality_.empty()) {
-            auto eqIt = equality_.find(val);
-            if (eqIt != equality_.end()) visit(eqIt->second);
-        }
+        if (LeafNode* const* eq = equality_.find(val)) visit(*eq);
 
         const InnerNode* node = root_;
         for (std::size_t level = 0; level < val.size() && node != nullptr; ++level) {
@@ -415,27 +413,29 @@ private:
     KeyShape shape_;
     InnerNode* root_;
     DestroyUserData destroyUserData_;
-    std::unordered_map<ElementKey, LeafNode*, detail::ElementKeyHash> equality_;
+    // Probed once per event per walked dimension - see flat_hash_map.hpp for why it isn't a
+    // std::unordered_map. An empty one (a dimension only ranges reference) skips the hash.
+    FlatHashMap<ElementKey, LeafNode*, detail::ElementKeyHash> equality_;
 
     std::uint32_t levelRadix(std::size_t level) const { return shape_.radix.at(level); }
     static LeafNode* newBucket() { return new LeafNode(); }
 
     LeafNode* insertEq(const ElementKey& v) {
-        LeafNode*& bucket = equality_[v];
+        LeafNode*& bucket = *equality_.tryEmplace(v).first;
         if (bucket == nullptr) bucket = newBucket();
         bucket->predCounter++;
         return bucket;
     }
 
     LeafNode* deleteEq(const ElementKey& v) {
-        auto it = equality_.find(v);
-        if (it == equality_.end() || it->second->predCounter == 0) {
+        LeafNode** bucket = equality_.find(v);
+        if (bucket == nullptr || (*bucket)->predCounter == 0) {
             throw std::logic_error(
                 "pstree: DeletePredicate would underflow an equality bucket's predCounter - "
                 "deleting a predicate that was never inserted, or double-deleting one");
         }
-        it->second->predCounter -= 1;
-        return it->second;
+        (*bucket)->predCounter -= 1;
+        return *bucket;
     }
 
     static LeafNode* decrementBucket(FlatDigitMap<LeafNode*>& markers, std::uint16_t threshold) {
@@ -720,11 +720,12 @@ private:
     }
 
     void reclaimEq(const ElementKey& v) {
-        auto it = equality_.find(v);
-        if (it == equality_.end() || it->second->predCounter != 0) return;
-        if (destroyUserData_) destroyUserData_(it->second->userData);
-        delete it->second;
-        equality_.erase(it);
+        LeafNode** bucket = equality_.find(v);
+        if (bucket == nullptr || (*bucket)->predCounter != 0) return;
+        LeafNode* doomed = *bucket;
+        equality_.erase(v);
+        if (destroyUserData_) destroyUserData_(doomed->userData);
+        delete doomed;
     }
 
     // Mirrors geFrom's own top-down walk, but recurses to the deepest level FIRST so it can
@@ -839,10 +840,10 @@ private:
     }
 
     void destroy() {
-        for (auto& [key, bucket] : equality_) {
+        equality_.forEach([this](const ElementKey&, LeafNode* bucket) {
             if (destroyUserData_) destroyUserData_(bucket->userData);
             delete bucket;
-        }
+        });
         equality_.clear();
         destroyInner(root_);
         root_ = nullptr;

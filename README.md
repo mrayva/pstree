@@ -241,6 +241,14 @@ by the redesign; briefly, on the now-superseded original design:
   whether the walk misses, and without the prefetch the node-layout change alone cost ~5% at high
   fan-out just by moving them. On nats_sidecar's pipeline bench these took +3.8% to +8.0% over the
   previous build, every workload.
+- **Flat hash tables for the per-event lookups.** Each tree's equality buckets and each string
+  dimension's intern table are probed once per event; both are `FlatHashMap`s
+  (`flat_hash_map.hpp`: one slot array, power-of-two size at most half full, each slot's hash
+  compared before its key, backward-shift deletion so no tombstones build up) instead of
+  `std::unordered_map`s, and strings hash with a wyhash-style short-input hash instead of
+  `std::hash`. The two `std::unordered_map`s had been ~21% of worker time with mixed
+  subscriptions; on nats_sidecar's pipeline bench this took mixed workloads +3.5% to +10.7% and
+  high fan-out +4.4%, with price-only workloads (no equality buckets or strings) at parity.
 - **The access predicate is chosen by measured selectivity once events have been seen.** The
   paper's static operator ranking can't tell `price < 2` from `volume >= 1000`, and puts a
   4-valued equality ahead of a range that matches 0.1% of events - yet every subscription in the

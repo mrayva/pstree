@@ -92,6 +92,7 @@
 #include <vector>
 
 #include "pstree/dim_sig.hpp"
+#include "pstree/flat_hash_map.hpp"
 #include "pstree/order_key.hpp"
 #include "pstree/predicate.hpp"
 #include "pstree/ps_tree.hpp"
@@ -147,19 +148,19 @@ public:
     // stored subscription, so a string stays interned exactly as long as some stored
     // subscription references it.
     std::int64_t internForInsert(std::string_view s) {
-        if (auto it = ids_.find(s); it != ids_.end()) {
-            ++it->second.refs;
-            return it->second.id;
+        if (Entry* e = ids_.find(s)) {
+            ++e->refs;
+            return e->id;
         }
-        std::int64_t id = nextId_++;
-        auto [it, inserted] = ids_.emplace(std::string(s), Entry{id, 1});
-        (void)inserted;
+        const std::int64_t id = nextId_;
+        byId_.emplace(id, std::string(s)); // first: if this throws, nothing has changed
         try {
-            byId_.emplace(id, &*it);
+            *ids_.tryEmplace(s).first = Entry{id, 1};
         } catch (...) {
-            ids_.erase(it);
+            byId_.erase(id);
             throw;
         }
+        ++nextId_;
         return id;
     }
 
@@ -171,48 +172,45 @@ public:
         if (byIt == byId_.end()) {
             throw std::logic_error("pstree: releasing an unknown interned string id - insert/delete bookkeeping bug");
         }
-        if (--byIt->second->second.refs == 0) {
-            ids_.erase(byIt->second->first);
+        Entry* e = ids_.find(byIt->second);
+        if (e == nullptr) {
+            throw std::logic_error("pstree: interned string id without its string - bookkeeping bug");
+        }
+        if (--e->refs == 0) {
+            ids_.erase(byIt->second);
             byId_.erase(byIt);
         }
     }
 
     std::int64_t lookupForSearch(std::string_view s) const {
-        if (ids_.empty()) return kSentinel; // no predicate references this dimension: skip the hash
-        auto it = ids_.find(s);
-        return it != ids_.end() ? it->second.id : kSentinel;
+        // An empty table (no predicate references this dimension) returns before hashing.
+        const Entry* e = ids_.find(s);
+        return e != nullptr ? e->id : kSentinel;
     }
 
     // The string interned as `id`, or nullptr if no stored predicate references it.
     const std::string* stringFor(std::int64_t id) const {
         auto it = byId_.find(id);
-        return it == byId_.end() ? nullptr : &it->second->first;
+        return it == byId_.end() ? nullptr : &it->second;
     }
 
     // Distinct strings currently interned.
     std::size_t size() const noexcept { return ids_.size(); }
 
 private:
-    // Heterogeneous lookup (std::string key, std::string_view probe) - same
-    // transparent-hash/equal_to<> pattern nats_sidecar's own string_view_lookup_map uses, for
-    // the same reason: avoid constructing a temporary std::string just to look up an existing
-    // key. Table lifetime matches one DimensionIndex's own lifetime (see AttrSchema::stringIntern
+    // Table lifetime matches one DimensionIndex's own lifetime (see AttrSchema::stringIntern
     // and PSTDynamic's constructor) - built fresh alongside each from-scratch tree rebuild, never
     // needing cross-rebuild consistency.
-    struct TransparentStringHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-    };
     struct Entry {
-        std::int64_t id;
-        std::size_t refs;
+        std::int64_t id = 0;
+        std::size_t refs = 0;
     };
-    using Map = std::unordered_map<std::string, Entry, TransparentStringHash, std::equal_to<>>;
-    Map ids_;
-    // id -> its ids_ element (node-based map: element pointers survive rehashing).
-    std::unordered_map<std::int64_t, Map::value_type*> byId_;
+    // string -> id, probed by std::string_view once per event per string attribute
+    // (lookupForSearch) - see flat_hash_map.hpp for why it isn't a std::unordered_map.
+    FlatHashMap<std::string, Entry, StringBytesHash> ids_;
+    // id -> its string, for release() and stringFor(); off the match path. Node-based, so the
+    // pointer stringFor() returns stays valid while the string is interned.
+    std::unordered_map<std::int64_t, std::string> byId_;
     std::int64_t nextId_ = 0;
 };
 

@@ -43,6 +43,7 @@ set(PSTREE_UNIT_TESTS
     test_predicate
     test_predicate_list
     test_dim_sig
+    test_flat_hash_map
     test_pst_dynamic
     test_pst_dynamic_stress
     test_pst_dynamic_count
