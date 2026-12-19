@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1033,7 +1034,239 @@ void test_unindexed_dimensions_still_checked() {
     require(pstd.matchIndexedEventCount(ie) == 1, "unindexed: count agrees");
 }
 
+// ---- Measured selectivity (estimateMatchFraction / reselectAccessPredicates) ----
+
+// 1000 events: price = i/10 (0..99.9), vol = i % 10, sym = "S0".."S3" on even events only.
+pstree::Event statsEvent(int i, bool symEveryEvent) {
+    pstree::Event e = {{"price", static_cast<double>(i) / 10.0}, {"vol", std::int64_t{i % 10}}};
+    if (symEveryEvent) {
+        e.push_back({"sym", std::string("S") + std::to_string(i % 4)});
+    } else if (i % 2 == 0) {
+        e.push_back({"sym", std::string("S") + std::to_string((i / 2) % 4)});
+    }
+    return e;
+}
+
+std::vector<pstree::AttrSchema> statsSchema() {
+    return {{"price", pstree::ValueType::kFloat},
+            {"vol", pstree::ValueType::kInteger},
+            {"sym", pstree::ValueType::kString}};
+}
+
+bool near(std::optional<double> v, double want, double tol = 0.005) {
+    return v && *v > want - tol && *v < want + tol;
+}
+
+void test_measured_selectivity_estimates() {
+    using pstree::CmpOp;
+    pstree::PSTDynamic pstd(statsSchema());
+    pstd.setStatsSampleInterval(1);
+    require(!pstd.estimateMatchFraction(P("price", CmpOp::kGt, {90.0})), "stats: no estimate before events");
+    for (int i = 0; i < 1000; ++i) pstd.matchEvent(statsEvent(i, false));
+    require(pstd.sampledEventCount() == 1000, "stats: every event sampled at interval 1");
+    require(!pstd.estimateMatchFraction(P("price", CmpOp::kGt, {90.0})), "stats: no estimate before a snapshot");
+    require(pstd.reselectAccessPredicates() == 0, "stats: nothing stored, nothing moved");
+
+    auto est = [&](pstree::SubPredicate p) { return pstd.estimateMatchFraction(p); };
+    using S = std::string;
+    require(near(est(P("price", CmpOp::kGt, {90.0})), 0.099), "stats: price > 90");
+    require(near(est(P("price", CmpOp::kGe, {90.0})), 0.100), "stats: price >= 90");
+    require(near(est(P("price", CmpOp::kLt, {5.0})), 0.050), "stats: price < 5");
+    require(near(est(P("price", CmpOp::kLe, {5.0})), 0.051), "stats: price <= 5");
+    require(near(est(P("price", CmpOp::kBetween, {10.0, 19.95})), 0.100), "stats: price between");
+    require(near(est(P("price", CmpOp::kBetween, {20.0, 10.0})), 0.0005, 0.0001), "stats: empty between");
+    require(near(est(P("vol", CmpOp::kEq, {std::int64_t{3}})), 0.1), "stats: vol = 3");
+    require(near(est(P("vol", CmpOp::kElemOf, {std::int64_t{1}, std::int64_t{2}})), 0.2), "stats: vol in");
+    require(near(est(P("vol", CmpOp::kNe, {std::int64_t{3}})), 1.0), "stats: != reaches every value");
+    // sym: on half the events, four values; no subscription references any of them.
+    require(near(est(P("sym", CmpOp::kEq, {pstree::Value(S("S1"))})), 0.125), "stats: unreferenced string");
+    require(near(est(P("sym", CmpOp::kEq, {pstree::Value(S("none"))})), 0.0005, 0.0001),
+            "stats: unseen string counts half a sample");
+    require(near(est(P("sym", CmpOp::kIsNotNull, {})), 0.5), "stats: is not null = presence");
+    require(!est(P("sym", CmpOp::kIsNull, {})), "stats: is null never estimated");
+    require(!est(P("sym", CmpOp::kGt, {pstree::Value(S("S1"))})), "stats: no order on string hashes");
+
+    // A literal interned after sampling resolves back to its text.
+    pstd.insertSubscription({1, {P("sym", CmpOp::kEq, {pstree::Value(S("S2"))})}});
+    pstree::SubPredicate interned = P("sym", CmpOp::kEq, {pstree::Value(std::int64_t{0})});
+    require(near(est(interned), 0.125), "stats: interned literal resolves to its string");
+
+    pstree::PSTDynamic off(statsSchema());
+    off.setStatsSampleInterval(0);
+    for (int i = 0; i < 1000; ++i) off.matchEvent(statsEvent(i, false));
+    off.reselectAccessPredicates();
+    require(off.sampledEventCount() == 0 && !off.estimateMatchFraction(P("price", CmpOp::kGt, {90.0})),
+            "stats: interval 0 disables sampling");
+}
+
+void test_measured_selectivity_chooses_and_reselects() {
+    using pstree::CmpOp;
+    using S = std::string;
+    pstree::PSTDynamic pstd(statsSchema());
+    pstd.setStatsSampleInterval(1);
+    // Static ranking: equality first, so sym (a quarter of events) is indexed.
+    pstree::Subscription narrow{1, {P("sym", CmpOp::kEq, {pstree::Value(S("S1"))}), P("price", CmpOp::kGt, {99.0})}};
+    // Two ranges of the same tier: static takes the first (55%); the second (50.5%) is only
+    // slightly better, so reselection must leave it alone.
+    pstree::Subscription close{2, {P("price", CmpOp::kGt, {45.0}), P("price", CmpOp::kLt, {50.5})}};
+    pstd.insertSubscription(narrow);
+    pstd.insertSubscription(close);
+    require(pstd.accessPredicateIndex(1) == 0u && pstd.accessPredicateIndex(2) == 0u, "reselect: static choices");
+    require(!pstd.reselectDue(), "reselect: not due before events");
+
+    for (int i = 0; i < 1000; ++i) pstd.matchEvent(statsEvent(i, true));
+    require(pstd.reselectDue(), "reselect: due after enough sampled events");
+    {
+        // Single-predicate subscriptions alone: nothing to choose, never due.
+        pstree::PSTDynamic single(statsSchema());
+        single.setStatsSampleInterval(1);
+        single.insertSubscription({1, {P("price", CmpOp::kGt, {50.0})}});
+        single.insertSubscription({2, narrow.predicates});
+        single.deleteSubscription(2);
+        for (int i = 0; i < 1000; ++i) single.matchEvent(statsEvent(i, true));
+        require(!single.reselectDue(), "reselect: never due without a multi-predicate subscription");
+        single.insertSubscription({3, narrow.predicates});
+        require(single.reselectDue(), "reselect: due once one exists");
+    }
+    require(pstd.reselectAccessPredicates() == 1, "reselect: one subscription moved");
+    require(pstd.accessPredicateIndex(1) == 1u, "reselect: sym = S1 -> price > 99");
+    require(pstd.accessPredicateIndex(2) == 0u, "reselect: small gain does not move");
+    require(!pstd.reselectDue(), "reselect: not due right after a pass");
+
+    // Inserted now, the same shapes are chosen from the stats directly.
+    pstd.insertSubscription({3, narrow.predicates});
+    pstd.insertSubscription({4, close.predicates});
+    require(pstd.accessPredicateIndex(3) == 1u && pstd.accessPredicateIndex(4) == 1u,
+            "reselect: insert uses measured selectivity");
+
+    std::vector<pstree::Subscription> subs = {narrow, close, {3, narrow.predicates}, {4, close.predicates}};
+    for (auto& sub : subs) {
+        for (auto& pred : sub.predicates) pstree::ensurePredicateCachedForInsert(pred);
+    }
+    auto check = [&](const std::string& what) {
+        for (int i = 0; i < 1000; i += 7) {
+            pstree::Event e = statsEvent(i, true);
+            auto got = pstd.matchEvent(e);
+            std::sort(got.begin(), got.end());
+            std::vector<std::uint64_t> want;
+            for (const auto& sub : subs) {
+                if (pstree::matchSubscription(e, sub)) want.push_back(sub.id);
+            }
+            if (got != want) {
+                require(false, what + ": event " + std::to_string(i));
+                return;
+            }
+        }
+    };
+    check("reselect: matches unchanged");
+    for (std::uint64_t id : {1, 2, 3, 4}) pstd.deleteSubscription(id);
+    for (int i = 0; i < 1000; i += 7) {
+        require(pstd.matchEvent(statsEvent(i, true)).empty(), "reselect: moved subscriptions deleted cleanly");
+    }
+}
+
+// Random subscriptions over three dimensions with every operator, inserted before and while
+// events flow, with reselection passes and deletes in between: the matches must always equal
+// a brute-force check of every live subscription.
+void test_measured_selectivity_differential() {
+    using pstree::CmpOp;
+    std::mt19937 rng(42);
+    pstree::PSTDynamic pstd(statsSchema());
+    pstd.setStatsSampleInterval(1);
+    auto randPred = [&](int dim) -> pstree::SubPredicate {
+        std::uniform_int_distribution<int> opPick(0, 5);
+        int op = opPick(rng);
+        if (dim == 0) {
+            double a = std::uniform_real_distribution<double>(0, 100)(rng);
+            double b = std::uniform_real_distribution<double>(0, 100)(rng);
+            switch (op) {
+                case 0: return P("price", CmpOp::kGt, {a});
+                case 1: return P("price", CmpOp::kLt, {a});
+                case 2: return P("price", CmpOp::kBetween, {std::min(a, b), std::max(a, b)});
+                case 3: return P("price", CmpOp::kGe, {a});
+                case 4: return P("price", CmpOp::kNe, {static_cast<double>(static_cast<int>(a)) / 10.0});
+                default: return P("price", CmpOp::kLe, {a});
+            }
+        }
+        if (dim == 1) {
+            std::int64_t v = std::uniform_int_distribution<std::int64_t>(0, 9)(rng);
+            switch (op) {
+                case 0: return P("vol", CmpOp::kEq, {v});
+                case 1: return P("vol", CmpOp::kNe, {v});
+                case 2: return P("vol", CmpOp::kElemOf, {v, (v + 3) % 10});
+                case 3: return P("vol", CmpOp::kNotElemOf, {v});
+                case 4: return P("vol", CmpOp::kGt, {v});
+                default: return P("vol", CmpOp::kIsNotNull, {});
+            }
+        }
+        std::string v = "S" + std::to_string(std::uniform_int_distribution<int>(0, 5)(rng));
+        switch (op) {
+            case 0: case 1: return P("sym", CmpOp::kEq, {pstree::Value(v)});
+            case 2: return P("sym", CmpOp::kNe, {pstree::Value(v)});
+            case 3: return P("sym", CmpOp::kElemOf, {pstree::Value(v), pstree::Value(std::string("S9"))});
+            case 4: return P("sym", CmpOp::kIsNull, {});
+            default: return P("sym", CmpOp::kIsNotNull, {});
+        }
+    };
+    std::vector<pstree::Subscription> live;
+    std::uint64_t nextId = 1;
+    auto addSubs = [&](int n) {
+        for (int k = 0; k < n; ++k) {
+            pstree::Subscription sub{nextId++, {}};
+            int npred = std::uniform_int_distribution<int>(1, 3)(rng);
+            for (int d = 0; d < npred; ++d) sub.predicates.push_back(randPred(std::uniform_int_distribution<int>(0, 2)(rng)));
+            pstd.insertSubscription(sub);
+            for (auto& pred : sub.predicates) pstree::ensurePredicateCachedForInsert(pred);
+            live.push_back(sub);
+        }
+    };
+    auto randEvent = [&]() {
+        pstree::Event e;
+        // Skewed: price mostly low, vol mostly small, sym often absent.
+        double u = std::uniform_real_distribution<double>(0, 1)(rng);
+        e.push_back({"price", 100.0 * u * u});
+        if (rng() % 5 != 0) e.push_back({"vol", std::int64_t(std::min<int>(9, std::geometric_distribution<int>(0.4)(rng)))});
+        if (rng() % 3 == 0) e.push_back({"sym", "S" + std::to_string(rng() % 6)});
+        return e;
+    };
+    int mismatches = 0;
+    auto runEvents = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            pstree::Event e = randEvent();
+            auto got = pstd.matchEvent(e);
+            std::sort(got.begin(), got.end());
+            std::vector<std::uint64_t> want;
+            for (const auto& sub : live) {
+                if (pstree::matchSubscription(e, sub)) want.push_back(sub.id);
+            }
+            std::sort(want.begin(), want.end());
+            if (got != want) ++mismatches;
+        }
+    };
+    std::size_t moved = 0;
+    addSubs(150);
+    for (int round = 0; round < 6; ++round) {
+        runEvents(600);
+        moved += pstd.reselectAccessPredicates();
+        runEvents(200);
+        addSubs(40);
+        for (int k = 0; k < 25 && !live.empty(); ++k) {
+            std::size_t at = rng() % live.size();
+            pstd.deleteSubscription(live[at].id);
+            live.erase(live.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+    }
+    runEvents(500);
+    require(mismatches == 0, "differential: " + std::to_string(mismatches) + " events mismatched");
+    require(moved > 0, "differential: reselection moved some subscriptions");
+    for (const auto& sub : live) pstd.deleteSubscription(sub.id);
+    require(pstd.matchEvent(randEvent()).empty(), "differential: empty after deleting all");
+}
+
 int main() {
+    test_measured_selectivity_estimates();
+    test_measured_selectivity_chooses_and_reselects();
+    test_measured_selectivity_differential();
     test_unindexed_dimensions_still_checked();
     test_select_acc_pred_matches_paper();
     test_select_acc_pred_prefers_higher_cardinality_dimension();

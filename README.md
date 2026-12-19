@@ -231,6 +231,20 @@ by the redesign; briefly, on the now-superseded original design:
 
 ### PSTDynamic (Phase 2) - see `pst_dynamic.hpp`'s own file-level comment for full detail
 
+- **The access predicate is chosen by measured selectivity once events have been seen.** The
+  paper's static operator ranking can't tell `price < 2` from `volume >= 1000`, and puts a
+  4-valued equality ahead of a range that matches 0.1% of events - yet every subscription in the
+  bucket an event reaches costs a full predicate check. PSTDynamic samples one event in 61 per
+  matching thread into a per-attribute ring of the last 1024 values, and estimates each
+  predicate's match fraction (presence times the share of sampled values that satisfy it) from a
+  sorted snapshot. Subscription literals can't stand in for the data: alert thresholds cluster at
+  the tails. Once 256 events are sampled, `insertSubscription()` picks the predicate with the
+  lowest estimate (exact ties - typically "no sample matched either" - fall back to the static
+  ranking), and `reselectAccessPredicates()` moves already-stored subscriptions whose estimate
+  improves by more than 20%. `reselectDue()` says when another pass is worthwhile (after 256
+  sampled events, then each doubling, at least every 65,536). The caller runs it as a writer;
+  `setStatsSampleInterval(0)` turns sampling off. On nats_sidecar's mixed-subscription pipeline
+  bench this took matching from ~1.7 us to ~0.2 us per event.
 - **Dimension signatures cover every dimension a subscription has a predicate on, including the
   access predicate's own dimension** - confirmed directly from Fig. 3's own worked example (S1/S2
   have predicates on `{attr1,attr2}`, signature `"110"`; not just the "other" dimension). The

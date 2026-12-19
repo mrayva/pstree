@@ -76,9 +76,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <optional>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
@@ -179,6 +181,12 @@ public:
         if (ids_.empty()) return kSentinel; // no predicate references this dimension: skip the hash
         auto it = ids_.find(s);
         return it != ids_.end() ? it->second.id : kSentinel;
+    }
+
+    // The string interned as `id`, or nullptr if no stored predicate references it.
+    const std::string* stringFor(std::int64_t id) const {
+        auto it = byId_.find(id);
+        return it == byId_.end() ? nullptr : &it->second->first;
     }
 
     // Distinct strings currently interned.
@@ -512,15 +520,50 @@ public:
             }
             return static_cast<double>(detail::opRank(p.op));
         };
-        std::size_t best = 0;
-        for (std::size_t i = 1; i < sub.predicates.size(); ++i) {
+        auto staticBetter = [&](std::size_t i, std::size_t best) {
             double rankBest = rankOf(sub.predicates[best]);
             double rankI = rankOf(sub.predicates[i]);
-            bool better = rankI < rankBest ||
+            return rankI < rankBest ||
                 (rankI == rankBest &&
                  detail::widthTieBreak(sub.predicates[i], cardinalityFor(sub.predicates[i])) <
                  detail::widthTieBreak(sub.predicates[best], cardinalityFor(sub.predicates[best])));
-            if (better) best = i;
+        };
+        // Measured selectivity first (see estimateMatchFraction): when every indexable
+        // predicate has an estimate, index the one the fewest sampled events satisfy - the
+        // static ranking can't tell `price < 2` from `volume >= 1000`, or a 4-valued equality
+        // from a 0.1% range. Exact ties (typically "no sampled event matched either") fall back
+        // to the static ranking, which prefers equality. Any predicate without an estimate
+        // (too few sampled events yet, or a decimal dimension) means the static ranking alone.
+        std::array<double, 8> estStorage;
+        std::vector<double> estHeap;
+        double* est = estStorage.data();
+        if (sub.predicates.size() > estStorage.size()) {
+            estHeap.resize(sub.predicates.size());
+            est = estHeap.data();
+        }
+        bool measured = false;
+        for (std::size_t i = 0; i < sub.predicates.size(); ++i) {
+            const SubPredicate& p = sub.predicates[i];
+            if (p.op == CmpOp::kIsNull) continue; // never an access predicate
+            std::optional<double> e = estimateMatchFraction(p);
+            if (!e) {
+                measured = false;
+                break;
+            }
+            est[i] = *e;
+            measured = true;
+        }
+        std::size_t best = 0;
+        if (measured) {
+            while (sub.predicates[best].op == CmpOp::kIsNull) ++best; // measured => one exists
+            for (std::size_t i = best + 1; i < sub.predicates.size(); ++i) {
+                if (sub.predicates[i].op == CmpOp::kIsNull) continue;
+                if (est[i] < est[best] || (est[i] == est[best] && staticBetter(i, best))) best = i;
+            }
+        } else {
+            for (std::size_t i = 1; i < sub.predicates.size(); ++i) {
+                if (staticBetter(i, best)) best = i;
+            }
         }
         // kIsNull ranks worst specifically so it's only ever chosen when nothing else is
         // available (see opRank) - meaning every predicate in `sub` is kIsNull (any other op
@@ -559,6 +602,153 @@ public:
         // randomized fuzzing generating exactly this case (a non-access kLt on a string
         // dimension) once this file's random op generator started exercising it.
         return best;
+    }
+
+    // ---- Measured selectivity ----
+    //
+    // The static ranking above cannot see data: it ranks `price < 2` and `volume >= 1000` the
+    // same, and puts a 4-valued equality ahead of a range only 0.1% of events satisfy. Every
+    // candidate an access-predicate bucket admits costs a full predicate check, so indexing on
+    // the predicate the fewest events satisfy is what matters. Thresholds people subscribe with
+    // cluster at the tails of the distribution, so subscription literals can't stand in for the
+    // data; events are sampled instead.
+    //
+    // One event in statsSampleInterval() per matching thread has each schema attribute value
+    // recorded into its dimension's ring of the kStatSamples most recent values (an
+    // order-preserving 64-bit key, or a hash for strings). insertSubscription() and
+    // reselectAccessPredicates() snapshot the rings (sorted) at most once per
+    // kStatsRefreshEvents newly sampled events, and estimateMatchFraction() reads that snapshot.
+    // Subscriptions inserted before enough events were seen keep their static choice until a
+    // caller runs reselectAccessPredicates() - reselectDue() says when that's worthwhile.
+    // Which predicate gets indexed never changes what matches.
+    static constexpr std::size_t kStatSamples = 1024;
+    static constexpr std::uint64_t kMinSampledEvents = 256;
+    static constexpr std::uint64_t kStatsRefreshEvents = 256;
+    static constexpr std::uint64_t kMaxReselectGap = 65536;
+    // reselectAccessPredicates() moves a subscription only when the new choice's estimate is
+    // below this fraction of the current one's, so near-equal predicates don't flip-flop.
+    static constexpr double kReselectGain = 0.8;
+    // Prime, so it never aliases with a caller's own every-Nth-call sampling (nats_sidecar
+    // times one search in 16): with 64, every sampled event would also be a timed one.
+    static constexpr std::uint32_t kDefaultStatsSampleInterval = 61;
+
+    // 0 disables sampling: every choice stays on the static ranking. Not thread-safe with
+    // concurrent matching; set it before events flow.
+    void setStatsSampleInterval(std::uint32_t interval) noexcept { statsSampleInterval_ = interval; }
+    std::uint32_t statsSampleInterval() const noexcept { return statsSampleInterval_; }
+    std::uint64_t sampledEventCount() const noexcept { return sampledEvents_.n.load(std::memory_order_relaxed); }
+
+    // Estimated fraction of events whose value reaches `p`'s tree bucket, from the last stats
+    // snapshot: the fraction carrying p's attribute times the fraction of sampled values that
+    // satisfy p (1 for the operators indexed as "matches every value": !=, not in, is not
+    // null). A count of zero counts as half a sample, so a rarely-matching predicate still
+    // compares above one on an attribute events never carry. nullopt when there are too few
+    // sampled events, for decimal attributes, and for is null (never an access predicate).
+    std::optional<double> estimateMatchFraction(const SubPredicate& p) const {
+        if (statsSampledEvents_ < kMinSampledEvents || p.op == CmpOp::kIsNull) return std::nullopt;
+        const DimensionIndex* dimPtr = nullptr;
+        if (p.attrIndex < dimsByIndex_.size()) {
+            dimPtr = dimsByIndex_[p.attrIndex];
+        } else if (auto it = dimensions_.find(p.attr); it != dimensions_.end()) {
+            dimPtr = &it->second;
+        }
+        if (dimPtr == nullptr || !dimPtr->samples) return std::nullopt;
+        const DimensionIndex& dim = *dimPtr;
+        const double present = dim.statsPresentFraction;
+        const std::vector<std::uint64_t>& s = dim.statsSorted;
+        if (s.empty()) return 0.0; // no sampled event carried this attribute
+        const auto n = static_cast<double>(s.size());
+        auto fraction = [&](std::size_t count) {
+            return present * std::max(static_cast<double>(std::min(count, s.size())), 0.5) / n;
+        };
+        auto keyOf = [&](const Value& v) { return sampleKey(dim, v); };
+        auto lower = [&](std::uint64_t k) { return static_cast<std::size_t>(std::lower_bound(s.begin(), s.end(), k) - s.begin()); };
+        auto upper = [&](std::uint64_t k) { return static_cast<std::size_t>(std::upper_bound(s.begin(), s.end(), k) - s.begin()); };
+        const bool ordered = dim.schema.type != ValueType::kString; // string keys are hashes
+        switch (p.op) {
+            case CmpOp::kNe:
+            case CmpOp::kNotElemOf:
+            case CmpOp::kIsNotNull:
+                return present;
+            case CmpOp::kEq:
+            case CmpOp::kElemOf: {
+                std::size_t count = 0;
+                for (const Value& v : p.vals) {
+                    auto k = keyOf(v);
+                    if (!k) return std::nullopt;
+                    count += upper(*k) - lower(*k);
+                }
+                return fraction(count);
+            }
+            case CmpOp::kLt:
+            case CmpOp::kLe:
+            case CmpOp::kGt:
+            case CmpOp::kGe: {
+                if (!ordered || p.vals.size() != 1) return std::nullopt;
+                auto k = keyOf(p.vals[0]);
+                if (!k) return std::nullopt;
+                switch (p.op) {
+                    case CmpOp::kLt: return fraction(lower(*k));
+                    case CmpOp::kLe: return fraction(upper(*k));
+                    case CmpOp::kGt: return fraction(s.size() - upper(*k));
+                    default: return fraction(s.size() - lower(*k));
+                }
+            }
+            case CmpOp::kBetween: {
+                if (!ordered || p.vals.size() != 2) return std::nullopt;
+                auto lo = keyOf(p.vals[0]);
+                auto hi = keyOf(p.vals[1]);
+                if (!lo || !hi) return std::nullopt;
+                return fraction(*hi < *lo ? 0 : upper(*hi) - lower(*lo));
+            }
+            case CmpOp::kIsNull:
+                break;
+        }
+        return std::nullopt;
+    }
+
+    // True once enough new events have been sampled since the last reselectAccessPredicates()
+    // that running it again may pay off: after kMinSampledEvents, then each time the count
+    // doubles, at least every kMaxReselectGap sampled events - and never while no stored
+    // subscription has a second predicate to choose. Cheap; safe to call from matching threads.
+    bool reselectDue() const noexcept {
+        return multiPredicateSubs_ != 0 &&
+               sampledEvents_.n.load(std::memory_order_relaxed) >=
+               nextReselectAt_.load(std::memory_order_relaxed);
+    }
+
+    // Re-chooses every stored subscription's access predicate from fresh stats and moves the
+    // ones whose estimate improves by more than kReselectGain. Returns how many moved. A
+    // writer, like insertSubscription(): no concurrent matching.
+    std::size_t reselectAccessPredicates() {
+        refreshStats(/*force=*/true);
+        const std::uint64_t sampled = statsSampledEvents_;
+        nextReselectAt_.store(sampled + std::clamp<std::uint64_t>(sampled, kMinSampledEvents, kMaxReselectGap),
+                              std::memory_order_relaxed);
+        if (sampled < kMinSampledEvents) return 0;
+        std::size_t moved = 0;
+        for (auto& [id, stored] : subscriptions_) {
+            if (stored.isNullOnly || stored.sub.predicates.size() == 1) continue; // nothing to choose
+            const std::size_t idx = selectAccPredIndex(stored.sub);
+            if (idx == stored.accIdx) continue;
+            auto eNew = estimateMatchFraction(stored.sub.predicates[idx]);
+            auto eCur = estimateMatchFraction(stored.sub.predicates[stored.accIdx]);
+            if (!eNew || (eCur && *eNew >= kReselectGain * *eCur)) continue;
+            removeFromTree(stored);
+            stored.accIdx = idx;
+            stored.accIdxSkippable =
+                detail::accessPredicateProvenExactlyByTreeMembership(stored.sub.predicates[idx].op);
+            placeInTree(&stored);
+            ++moved;
+        }
+        return moved;
+    }
+
+    // The index of `subId`'s current access predicate, for tests and diagnostics.
+    std::optional<std::size_t> accessPredicateIndex(std::uint64_t subId) const {
+        auto it = subscriptions_.find(subId);
+        if (it == subscriptions_.end() || it->second.isNullOnly) return std::nullopt;
+        return it->second.accIdx;
     }
 
     // Algorithm 4, InsertSubscription.
@@ -696,6 +886,7 @@ public:
                 subscriptions_.emplace(sub.id, StoredSubscription{interned, /*accIdx=*/0,
                                                                   /*accIdxSkippable=*/false, /*isNullOnly=*/true});
             } else {
+                refreshStats(/*force=*/false);
                 accIdx = selectAccPredIndex(interned);
             }
         } catch (...) {
@@ -715,7 +906,6 @@ public:
 
         const SubPredicate& chosenAccPred = interned.predicates.at(accIdx);
         bool accIdxSkippable = detail::accessPredicateProvenExactlyByTreeMembership(chosenAccPred.op);
-        std::vector<std::string> subDims = detail::dimSigDimensions(interned);
 
         // Stored BEFORE the leaf loop below, not after: reorganizeGroups() (triggered by
         // growth mid-loop) needs every currently-grouped subscription's own storage, including
@@ -732,32 +922,8 @@ public:
         // `interned` is a straight copy of `sub` with only predicate VALUES rewritten.
         auto [subIt, subInserted] =
             subscriptions_.emplace(sub.id, StoredSubscription{std::move(interned), accIdx, accIdxSkippable});
-        // Points at the whole entry (sub + accIdx), not just its `.sub` field - see
-        // LeafGroupState::groups' own comment for why MatchEvent's hot loop needs accIdx too.
-        const StoredSubscription* subPtr = &subIt->second;
-        // Re-bound from the STORED (moved-into) copy, not the now-moved-from local `interned` -
-        // both hold the identical interned values either way, this just avoids reading through
-        // a moved-from object.
-        const SubPredicate& accPred = subPtr->sub.predicates.at(accIdx);
-        DimensionIndex& dim = dimensions_.at(accPred.attr);
-
-        auto lowLevel = buildLowLevel(dim, accPred);
-        std::vector<LeafNode*> leafNodes = applyLowLevel(dim, lowLevel, /*insert=*/true);
-
-        // Built from the SAME accIdx/accIdxSkippable locals already computed above (not
-        // re-derived from subPtr) - see GroupEntry's own comment for why that matters.
-        bool onlyPredicateIsAccess = subPtr->sub.predicates.size() == 1;
-
-        for (LeafNode* leaf : leafNodes) {
-            LeafGroupState& state = groupStateFor(leaf);
-            DimSig sig = calculateDimSig(subDims, state.dimSigLen);
-            state.groups[sig].push_back(GroupEntry{sub.id, subPtr, accIdx, accIdxSkippable, onlyPredicateIsAccess});
-            state.subNum += 1;
-            if (state.subNum >= detail::growThreshold(state.dimSigLen)) {
-                state.dimSigLen += 1;
-                reorganizeGroups(state);
-            }
-        }
+        placeInTree(&subIt->second);
+        if (subIt->second.sub.predicates.size() > 1) ++multiPredicateSubs_;
     }
 
     // Algorithm 5, MatchEvent. Restructured from the paper's own two-phase loop (collect
@@ -901,57 +1067,9 @@ public:
             return;
         }
 
-        const Subscription sub = subIt->second.sub; // copy - erased from subscriptions_ before returning
-        // Read back the index InsertSubscription chose and stored, rather than recomputing via
-        // selectAccPredIndex() - see that function's own comment for why recomputing here could
-        // now pick a DIFFERENT predicate than insert time did (observedValues keeps changing as
-        // more subscriptions are inserted in between).
-        std::size_t accIdx = subIt->second.accIdx;
-        const SubPredicate& accPred = sub.predicates.at(accIdx);
-        DimensionIndex& dim = dimensions_.at(accPred.attr);
-
-        auto lowLevel = buildLowLevel(dim, accPred);
-        std::vector<LeafNode*> leafNodes = applyLowLevel(dim, lowLevel, /*insert=*/false);
-
-        std::vector<std::string> subDims = detail::dimSigDimensions(sub);
-
-        for (LeafNode* leaf : leafNodes) {
-            if (leaf->userData == nullptr) {
-                throw std::logic_error("pstree: leaf group state missing on delete - insert/delete bookkeeping bug");
-            }
-            LeafGroupState& state = *static_cast<LeafGroupState*>(leaf->userData);
-            DimSig sig = calculateDimSig(subDims, state.dimSigLen);
-            auto groupIt = state.groups.find(sig);
-            if (groupIt == state.groups.end()) {
-                throw std::logic_error("pstree: subscription's group missing on delete - insert/delete bookkeeping bug");
-            }
-            auto& ids = groupIt->second;
-            auto idIt = std::find_if(ids.begin(), ids.end(),
-                                      [subId](const auto& entry) { return entry.id == subId; });
-            if (idIt == ids.end()) {
-                throw std::logic_error("pstree: subscription id missing from its own group on delete");
-            }
-            ids.erase(idIt);
-            if (ids.empty()) state.groups.erase(groupIt);
-            state.subNum -= 1;
-            if (state.dimSigLen > detail::kInitialDimSigLen &&
-                state.subNum <= detail::shrinkThreshold(state.dimSigLen)) {
-                state.dimSigLen -= 1;
-                reorganizeGroups(state);
-            }
-        }
-
-        // Space reclamation ("MergeSpaces" - see ps_tree.hpp's own file-level comment and this
-        // repo's README "Space merging is deferred" note): now that every leaf's userData has
-        // been fully read/updated above (the ONLY reason freeing had to wait - see reclaim()'s
-        // own doc comment), it's safe to free any bucket that just dropped to a zero
-        // predCounter, and to prune any InnerNode left with nothing in it as a result. Called
-        // per low-level predicate, same as insert/delete themselves.
-        for (auto& p : lowLevel) {
-            dim.tree.reclaim(p);
-        }
-
-        for (const auto& pred : sub.predicates) releasePredicateRefs(pred);
+        removeFromTree(subIt->second);
+        if (subIt->second.sub.predicates.size() > 1) --multiPredicateSubs_;
+        for (const auto& pred : subIt->second.sub.predicates) releasePredicateRefs(pred);
         subscriptions_.erase(subIt);
     }
 
@@ -1038,7 +1156,199 @@ private:
         // observedValues as "this domain really is small" (see detail::isWeakEquality): the
         // first few subscriptions on any dimension see a tiny cardinality regardless.
         std::size_t predicateRefs = 0;
+        // Measured selectivity (see the comment above kStatSamples): rings of the last
+        // kStatSamples sampled events' values for this attribute and whether each event carried
+        // it, written by matching threads (relaxed atomics, slot shared by every dimension;
+        // null for decimal attributes, which aren't sampled). refreshStats() takes the sorted
+        // snapshot of present values and the present fraction estimateMatchFraction() reads.
+        std::unique_ptr<std::atomic<std::uint64_t>[]> samples =
+            schema.type == ValueType::kDecimal ? nullptr
+                                               : std::make_unique<std::atomic<std::uint64_t>[]>(kStatSamples);
+        std::unique_ptr<std::atomic<bool>[]> samplePresent =
+            schema.type == ValueType::kDecimal ? nullptr : std::make_unique<std::atomic<bool>[]>(kStatSamples);
+        std::vector<std::uint64_t> statsSorted;
+        double statsPresentFraction = 0.0;
     };
+
+    // Places a stored subscription's access predicate (subPtr->accIdx) in its dimension's tree
+    // and groups it under every resulting leaf. insertSubscription() and
+    // reselectAccessPredicates() share it; `subPtr` points into subscriptions_.
+    void placeInTree(const StoredSubscription* subPtr) {
+        const std::uint64_t id = subPtr->sub.id;
+        const std::size_t accIdx = subPtr->accIdx;
+        const SubPredicate& accPred = subPtr->sub.predicates.at(accIdx);
+        DimensionIndex& dim = dimensions_.at(accPred.attr);
+        std::vector<std::string> subDims = detail::dimSigDimensions(subPtr->sub);
+
+        auto lowLevel = buildLowLevel(dim, accPred);
+        std::vector<LeafNode*> leafNodes = applyLowLevel(dim, lowLevel, /*insert=*/true);
+
+        // GroupEntry mirrors accIdx/accIdxSkippable from the stored subscription - see its own
+        // comment for why.
+        bool onlyPredicateIsAccess = subPtr->sub.predicates.size() == 1;
+
+        for (LeafNode* leaf : leafNodes) {
+            LeafGroupState& state = groupStateFor(leaf);
+            DimSig sig = calculateDimSig(subDims, state.dimSigLen);
+            state.groups[sig].push_back(
+                GroupEntry{id, subPtr, accIdx, subPtr->accIdxSkippable, onlyPredicateIsAccess});
+            state.subNum += 1;
+            if (state.subNum >= detail::growThreshold(state.dimSigLen)) {
+                state.dimSigLen += 1;
+                reorganizeGroups(state);
+            }
+        }
+    }
+
+    // Undoes placeInTree() for `stored` (its current accIdx), reclaiming emptied buckets.
+    // Leaves the subscription itself, and its predicate references, in place.
+    void removeFromTree(const StoredSubscription& stored) {
+        const Subscription& sub = stored.sub;
+        const std::uint64_t subId = sub.id;
+        // Read back the index InsertSubscription chose and stored, rather than recomputing via
+        // selectAccPredIndex() - see that function's own comment for why recomputing here could
+        // now pick a DIFFERENT predicate than insert time did (observedValues keeps changing as
+        // more subscriptions are inserted in between).
+        std::size_t accIdx = stored.accIdx;
+        const SubPredicate& accPred = sub.predicates.at(accIdx);
+        DimensionIndex& dim = dimensions_.at(accPred.attr);
+
+        auto lowLevel = buildLowLevel(dim, accPred);
+        std::vector<LeafNode*> leafNodes = applyLowLevel(dim, lowLevel, /*insert=*/false);
+
+        std::vector<std::string> subDims = detail::dimSigDimensions(sub);
+
+        for (LeafNode* leaf : leafNodes) {
+            if (leaf->userData == nullptr) {
+                throw std::logic_error("pstree: leaf group state missing on delete - insert/delete bookkeeping bug");
+            }
+            LeafGroupState& state = *static_cast<LeafGroupState*>(leaf->userData);
+            DimSig sig = calculateDimSig(subDims, state.dimSigLen);
+            auto groupIt = state.groups.find(sig);
+            if (groupIt == state.groups.end()) {
+                throw std::logic_error("pstree: subscription's group missing on delete - insert/delete bookkeeping bug");
+            }
+            auto& ids = groupIt->second;
+            auto idIt = std::find_if(ids.begin(), ids.end(),
+                                      [subId](const auto& entry) { return entry.id == subId; });
+            if (idIt == ids.end()) {
+                throw std::logic_error("pstree: subscription id missing from its own group on delete");
+            }
+            ids.erase(idIt);
+            if (ids.empty()) state.groups.erase(groupIt);
+            state.subNum -= 1;
+            if (state.dimSigLen > detail::kInitialDimSigLen &&
+                state.subNum <= detail::shrinkThreshold(state.dimSigLen)) {
+                state.dimSigLen -= 1;
+                reorganizeGroups(state);
+            }
+        }
+
+        // Space reclamation ("MergeSpaces" - see ps_tree.hpp's own file-level comment and this
+        // repo's README "Space merging is deferred" note): now that every leaf's userData has
+        // been fully read/updated above (the ONLY reason freeing had to wait - see reclaim()'s
+        // own doc comment), it's safe to free any bucket that just dropped to a zero
+        // predCounter, and to prune any InnerNode left with nothing in it as a result. Called
+        // per low-level predicate, same as insert/delete themselves.
+        for (auto& p : lowLevel) {
+            dim.tree.reclaim(p);
+        }
+
+    }
+
+    // Order-preserving 64-bit sample key for `v` on `dim` (strings: a hash, equality only).
+    // nullopt for decimal attributes and for a value not of the attribute's type. A string
+    // predicate literal is usually already interned (an int64 id) - resolved back to its text.
+    static std::optional<std::uint64_t> sampleKey(const DimensionIndex& dim, const Value& v) {
+        constexpr std::uint64_t kSign = std::uint64_t{1} << 63;
+        switch (dim.schema.type) {
+            case ValueType::kBoolean:
+                if (auto* b = std::get_if<bool>(&v)) return *b ? 1 : 0;
+                return std::nullopt;
+            case ValueType::kInteger:
+                if (auto* i = std::get_if<std::int64_t>(&v)) return static_cast<std::uint64_t>(*i) ^ kSign;
+                return std::nullopt;
+            case ValueType::kFloat:
+                if (auto* d = std::get_if<double>(&v)) {
+                    std::uint64_t bits;
+                    std::memcpy(&bits, d, sizeof bits);
+                    return (bits & kSign) ? ~bits : bits | kSign;
+                }
+                return std::nullopt;
+            case ValueType::kString:
+                if (auto* str = std::get_if<std::string>(&v)) return std::hash<std::string_view>{}(*str);
+                if (auto* id = std::get_if<std::int64_t>(&v)) {
+                    const std::string* text = dim.schema.stringIntern->stringFor(*id);
+                    if (text == nullptr) return std::nullopt;
+                    return std::hash<std::string_view>{}(*text);
+                }
+                return std::nullopt;
+            case ValueType::kDecimal:
+                return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    // Whether the calling thread samples this event (see the measured-selectivity comment). A
+    // per-thread countdown, not a shared counter: no cache line bounces between matching
+    // threads.
+    bool takeStatsSample() const noexcept {
+        static thread_local std::uint32_t countdown = 0;
+        const std::uint32_t interval = statsSampleInterval_;
+        if (interval == 0) return false;
+        if (countdown == 0 || countdown >= interval) {
+            countdown = interval - 1;
+            return true;
+        }
+        --countdown;
+        return false;
+    }
+
+    // Out of line: runs for one event in statsSampleInterval(), off the per-event path. Raw
+    // values, before interning - a string no subscription references yet must still count.
+    template <typename EventT>
+    [[gnu::noinline]] void recordSampledEvent(const EventT& event) const noexcept {
+        std::array<std::optional<std::uint64_t>, kMaxSchemaAttrs> keys{};
+        for (const auto& pair : event) {
+            const DimensionIndex* dimPtr = dimensionFor(pair);
+            if (dimPtr != nullptr) keys[dimPtr->index] = sampleKey(*dimPtr, pair.val);
+        }
+        recordSample(std::span<const std::optional<std::uint64_t>>(keys.data(), dimensions_.size()));
+    }
+
+    // Writes one sampled event's values: slot `slot` of every dimension's ring, marked absent
+    // for the attributes the event lacks. keys[i] is dimension i's sample key, if present.
+    void recordSample(std::span<const std::optional<std::uint64_t>> keys) const noexcept {
+        const std::uint64_t n = sampledEvents_.n.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t slot = static_cast<std::size_t>(n % kStatSamples);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const DimensionIndex& dim = *dimsByIndex_[i];
+            if (!dim.samples) continue;
+            if (keys[i]) dim.samples[slot].store(*keys[i], std::memory_order_relaxed);
+            dim.samplePresent[slot].store(keys[i].has_value(), std::memory_order_relaxed);
+        }
+    }
+
+    // Re-snapshots every dimension's sample ring (sorted) for estimateMatchFraction() - when
+    // forced, or once kStatsRefreshEvents more events were sampled since the last snapshot.
+    void refreshStats(bool force) {
+        const std::uint64_t sampled = sampledEvents_.n.load(std::memory_order_relaxed);
+        if (!force && sampled < statsSampledEvents_ + kStatsRefreshEvents) return;
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(sampled, kStatSamples));
+        for (auto& [name, dim] : dimensions_) {
+            if (!dim.samples) continue;
+            dim.statsSorted.clear();
+            for (std::size_t i = 0; i < n; ++i) {
+                if (dim.samplePresent[i].load(std::memory_order_relaxed)) {
+                    dim.statsSorted.push_back(dim.samples[i].load(std::memory_order_relaxed));
+                }
+            }
+            std::sort(dim.statsSorted.begin(), dim.statsSorted.end());
+            dim.statsPresentFraction =
+                n == 0 ? 0.0 : static_cast<double>(dim.statsSorted.size()) / static_cast<double>(n);
+        }
+        statsSampledEvents_ = sampled;
+    }
 
     // Per predicate value of a stored subscription: one interned-string reference (string
     // dimensions; rewrites `pred.vals` to the ids) and one observedValues count, plus one
@@ -1217,6 +1527,8 @@ private:
         // the constructor - no runtime check needed on this per-event path.
         indexed = std::span<const Value*>(indexedStorage.data(), dimensions_.size());
         std::fill(indexed.begin(), indexed.end(), nullptr);
+        // Measured selectivity: one event in statsSampleInterval() records its values.
+        if (takeStatsSample()) [[unlikely]] recordSampledEvent(event);
         for (const auto& pair : event) {
             const DimensionIndex* dimPtr = dimensionFor(pair);
             if (dimPtr == nullptr) continue; // outside the schema - ignore, not an error
@@ -1509,6 +1821,20 @@ private:
     // dimsByIndex_[d.index] == &d for every dimension (see the constructor).
     std::vector<const DimensionIndex*> dimsByIndex_;
     std::unordered_map<std::uint64_t, StoredSubscription> subscriptions_;
+
+    // Measured selectivity - see the comment above kStatSamples.
+    std::uint32_t statsSampleInterval_ = kDefaultStatsSampleInterval;
+    // The one counter matching threads write (once per sampled event), alone on its cache line
+    // so those writes never invalidate the read-only state every match reads.
+    struct alignas(64) SampleCounter {
+        std::atomic<std::uint64_t> n{0};
+    };
+    mutable SampleCounter sampledEvents_;
+    std::atomic<std::uint64_t> nextReselectAt_{kMinSampledEvents};
+    std::uint64_t statsSampledEvents_ = 0; // sampledEvents_ at the last refreshStats()
+    // Stored tree-indexed subscriptions with more than one predicate: the only ones a
+    // reselection can move.
+    std::size_t multiPredicateSubs_ = 0;
 };
 
 } // namespace pstree
