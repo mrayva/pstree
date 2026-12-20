@@ -116,7 +116,15 @@ public:
     template <typename P>
     const V* find(const P& probe) const noexcept {
         if (size_ == 0) return nullptr;
-        const std::uint64_t tag = tagOf(probe);
+        return findHashed(probe, static_cast<std::uint64_t>(Hash{}(probe)));
+    }
+
+    // find() for a caller that already has Hash{}(probe) - computed once and used for more
+    // than this lookup (StringInternTable::idForEvent).
+    template <typename P>
+    const V* findHashed(const P& probe, std::uint64_t hash) const noexcept {
+        if (size_ == 0) return nullptr;
+        const std::uint64_t tag = hash | (std::uint64_t{1} << 63);
         for (std::size_t i = tag & mask_;; i = (i + 1) & mask_) {
             const Slot& s = slots_[i];
             if (s.tag == 0) return nullptr;

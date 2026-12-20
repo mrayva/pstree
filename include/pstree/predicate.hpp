@@ -412,7 +412,8 @@ using Event = std::vector<EventPair>;
 // attribute's ordinal in the schema PSTDynamic was constructed with (PSTDynamic::
 // attributeIndex()). PSTDynamic::matchIndexedEvent() and its siblings take one in place of an
 // Event, with the same matching semantics, and skip resolving every attribute name against the
-// schema.
+// schema. A string attribute's value may be given as its id from that attribute's
+// StringInternTable::idForEvent() (a std::int64_t) in place of the string itself.
 struct IndexedEventPair {
     std::size_t index;
     Value val;

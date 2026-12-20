@@ -1263,6 +1263,118 @@ void test_measured_selectivity_differential() {
     require(pstd.matchEvent(randEvent()).empty(), "differential: empty after deleting all");
 }
 
+// An IndexedEvent may carry a string attribute as its id from StringInternTable::idForEvent()
+// instead of the string (nats_sidecar does, to skip copying each string into the event). Both
+// forms - and an event mixing them, repeating the attribute - must match exactly as the string
+// does, and must feed the same selectivity samples: two engines given the same subscriptions,
+// one fed strings and one fed ids, must reach the same estimates and the same reselections.
+void test_indexed_event_string_ids() {
+    using pstree::CmpOp;
+    std::mt19937 rng(7);
+    // raw and ids sample every event, the same events in the same order; mix samples none.
+    pstree::PSTDynamic raw(statsSchema()), ids(statsSchema()), mix(statsSchema());
+    raw.setStatsSampleInterval(1);
+    ids.setStatsSampleInterval(1);
+    mix.setStatsSampleInterval(0);
+    const std::size_t priceAt = *ids.attributeIndex("price"), volAt = *ids.attributeIndex("vol"),
+                      symAt = *ids.attributeIndex("sym");
+    require(ids.stringInternTable(symAt) != nullptr, "string ids: sym has an intern table");
+    require(ids.stringInternTable(priceAt) == nullptr && ids.stringInternTable(volAt) == nullptr,
+            "string ids: no intern table for a non-string attribute");
+    require(ids.stringInternTable(99) == nullptr, "string ids: no intern table outside the schema");
+
+    auto symPred = [&]() -> pstree::SubPredicate {
+        std::string v = "S" + std::to_string(rng() % 8);
+        switch (rng() % 5) {
+            case 0: return P("sym", CmpOp::kNe, {pstree::Value(v)});
+            case 1: return P("sym", CmpOp::kElemOf, {pstree::Value(v), pstree::Value(std::string("S9"))});
+            case 2: return P("sym", CmpOp::kNotElemOf, {pstree::Value(v)});
+            default: return P("sym", CmpOp::kEq, {pstree::Value(v)});
+        }
+    };
+    std::vector<pstree::Subscription> live;
+    for (std::uint64_t id = 1; id <= 200; ++id) {
+        pstree::Subscription sub{id, {symPred()}};
+        if (rng() % 2) sub.predicates.push_back(P("price", CmpOp::kGt, {static_cast<double>(rng() % 100)}));
+        if (rng() % 3 == 0) sub.predicates.push_back(symPred());
+        raw.insertSubscription(sub);
+        ids.insertSubscription(sub);
+        mix.insertSubscription(sub);
+        for (auto& pred : sub.predicates) pstree::ensurePredicateCachedForInsert(pred);
+        live.push_back(sub);
+    }
+    const pstree::StringInternTable& table = *ids.stringInternTable(symAt);
+    const pstree::StringInternTable& mixTable = *mix.stringInternTable(symAt);
+    require(table.idForEvent("never seen") < 0, "string ids: an unreferenced string gets an id below 0");
+
+    int mismatches = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const double price = static_cast<double>(rng() % 1000) / 10.0;
+        // S0..S7 are referenced by some subscription, S10..S13 by none.
+        const std::string sym = "S" + std::to_string(rng() % 2 ? rng() % 8 : 10 + rng() % 4);
+        const bool hasSym = rng() % 4 != 0;
+        pstree::Event named = {{"price", price}};
+        if (hasSym) named.push_back({"sym", sym});
+        std::vector<std::uint64_t> want;
+        for (const auto& sub : live) {
+            if (pstree::matchSubscription(named, sub)) want.push_back(sub.id);
+        }
+        std::sort(want.begin(), want.end());
+
+        pstree::IndexedEvent asString = {{priceAt, price}};
+        pstree::IndexedEvent asId = {{priceAt, price}};
+        pstree::IndexedEvent mixed = {{priceAt, price}};
+        if (hasSym) {
+            asString.push_back({symAt, sym});
+            asId.push_back({symAt, table.idForEvent(sym)});
+            // Repeated, alternating forms: the last occurrence (`sym`) wins either way.
+            if (i % 3 == 2) {
+                mixed.push_back({symAt, mixTable.idForEvent("S5")});
+                mixed.push_back({symAt, mixTable.idForEvent(sym)});
+            } else if (i % 3 == 1) {
+                mixed.push_back({symAt, std::string("S3")});
+                mixed.push_back({symAt, mixTable.idForEvent("S4")});
+                mixed.push_back({symAt, std::string("S12")});
+                mixed.push_back({symAt, sym});
+            } else {
+                mixed.push_back({symAt, mixTable.idForEvent("S3")});
+                mixed.push_back({symAt, std::string("S4")});
+                mixed.push_back({symAt, mixTable.idForEvent("S12")});
+                mixed.push_back({symAt, mixTable.idForEvent(sym)});
+            }
+        }
+        auto check = [&](std::vector<std::uint64_t> got, std::size_t count) {
+            std::sort(got.begin(), got.end());
+            if (got != want || count != want.size()) ++mismatches;
+        };
+        check(raw.matchIndexedEvent(asString), raw.matchIndexedEventCount(asString));
+        check(ids.matchIndexedEvent(asId), ids.matchIndexedEventCount(asId));
+        const pstree::IndexedEvent before = mixed;
+        check(mix.matchIndexedEvent(mixed), mix.matchIndexedEventCount(mixed));
+        if (mixed.size() != before.size() || !std::equal(mixed.begin(), mixed.end(), before.begin(),
+                [](const auto& a, const auto& b) { return a.index == b.index && a.val == b.val; })) {
+            ++mismatches; // the caller's event must never be written to
+        }
+    }
+    require(mismatches == 0, "string ids: " + std::to_string(mismatches) + " events mismatched");
+
+    require(raw.sampledEventCount() == ids.sampledEventCount(), "string ids: same number of samples");
+    require(raw.reselectAccessPredicates() == ids.reselectAccessPredicates(),
+            "string ids: same reselections from the same samples");
+    for (int k = 0; k < 14; ++k) {
+        const std::string v = "S" + std::to_string(k);
+        for (CmpOp op : {CmpOp::kEq, CmpOp::kNe, CmpOp::kIsNotNull}) {
+            auto pred = op == CmpOp::kIsNotNull ? P("sym", op, {}) : P("sym", op, {pstree::Value(v)});
+            auto a = raw.estimateMatchFraction(pred), b = ids.estimateMatchFraction(pred);
+            require(a.has_value() && a == b, "string ids: same estimate for sym vs " + v);
+        }
+    }
+    for (const auto& sub : live) {
+        require(raw.accessPredicateIndex(sub.id) == ids.accessPredicateIndex(sub.id),
+                "string ids: same access predicate for subscription " + std::to_string(sub.id));
+    }
+}
+
 // At the default interval, the first kMinSampledEvents events are all sampled - the first
 // reselection is due after that many events, not interval times as many - then one in the
 // interval.
@@ -1292,6 +1404,7 @@ void test_measured_selectivity_warm_up() {
 }
 
 int main() {
+    test_indexed_event_string_ids();
     test_measured_selectivity_warm_up();
     test_measured_selectivity_estimates();
     test_measured_selectivity_chooses_and_reselects();

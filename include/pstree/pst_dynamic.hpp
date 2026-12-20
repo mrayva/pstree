@@ -188,6 +188,30 @@ public:
         return e != nullptr ? e->id : kSentinel;
     }
 
+    // An event string's id, looked up straight from its bytes: for a caller building an event
+    // that puts this std::int64_t in the pair in place of the string itself (see
+    // PSTDynamic::stringInternTable()), so the string is never copied into the event. Matches
+    // exactly as the string would - scanCandidates() takes the id as already looked up. A
+    // string no stored predicate references gets a negative id (real ids are >= 0, so it equals
+    // none of them, as kSentinel does) that carries the string's sample key, so measured
+    // selectivity still tells such strings apart (sampleKey()). Valid until the next insert or
+    // delete on the PSTDynamic owning this table.
+    std::int64_t idForEvent(std::string_view s) const noexcept {
+        const std::uint64_t h = detail::hashBytes(s.data(), s.size());
+        if (const Entry* e = ids_.findHashed(s, h)) return e->id;
+        return static_cast<std::int64_t>(sampleKeyOf(h) | kUnreferencedBit);
+    }
+
+    // A string's selectivity sample key, from its text or from an idForEvent() id below 0. The
+    // same 63 bits either way, so a predicate literal and an event value for the same string
+    // always agree.
+    static std::uint64_t sampleKeyOf(std::string_view s) noexcept {
+        return sampleKeyOf(detail::hashBytes(s.data(), s.size()));
+    }
+    static std::uint64_t sampleKeyOfUnreferenced(std::int64_t id) noexcept {
+        return static_cast<std::uint64_t>(id) & ~kUnreferencedBit;
+    }
+
     // The string interned as `id`, or nullptr if no stored predicate references it.
     const std::string* stringFor(std::int64_t id) const {
         auto it = byId_.find(id);
@@ -205,6 +229,8 @@ private:
         std::int64_t id = 0;
         std::size_t refs = 0;
     };
+    static constexpr std::uint64_t kUnreferencedBit = std::uint64_t{1} << 63;
+    static std::uint64_t sampleKeyOf(std::uint64_t hash) noexcept { return hash >> 1; }
     // string -> id, probed by std::string_view once per event per string attribute
     // (lookupForSearch) - see flat_hash_map.hpp for why it isn't a std::unordered_map.
     FlatHashMap<std::string, Entry, StringBytesHash> ids_;
@@ -1031,6 +1057,16 @@ public:
         return count;
     }
 
+    // The intern table of string attribute `index` (attributeIndex()), or nullptr if `index` is
+    // outside the schema or not a string attribute. Its idForEvent() gives the value to put in
+    // an event pair for that attribute in place of the string itself. The table lives as long as
+    // this PSTDynamic.
+    const StringInternTable* stringInternTable(std::size_t index) const noexcept {
+        if (index >= dimsByIndex_.size()) return nullptr;
+        const DimensionIndex& dim = *dimsByIndex_[index];
+        return dim.schema.type == ValueType::kString ? dim.schema.stringIntern.get() : nullptr;
+    }
+
     // The ordinal of attribute `name` in the schema this PSTDynamic was constructed with - its
     // position in that AttrSchema vector, fixed for the object's lifetime - for building an
     // IndexedEvent. nullopt if `name` is not in the schema.
@@ -1287,11 +1323,13 @@ private:
                 }
                 return std::nullopt;
             case ValueType::kString:
-                if (auto* str = std::get_if<std::string>(&v)) return std::hash<std::string_view>{}(*str);
+                if (auto* str = std::get_if<std::string>(&v)) return StringInternTable::sampleKeyOf(*str);
                 if (auto* id = std::get_if<std::int64_t>(&v)) {
+                    // Below 0: an event's unreferenced string (StringInternTable::idForEvent).
+                    if (*id < 0) return StringInternTable::sampleKeyOfUnreferenced(*id);
                     const std::string* text = dim.schema.stringIntern->stringFor(*id);
                     if (text == nullptr) return std::nullopt;
-                    return std::hash<std::string_view>{}(*text);
+                    return StringInternTable::sampleKeyOf(*text);
                 }
                 return std::nullopt;
             case ValueType::kDecimal:
@@ -1336,7 +1374,8 @@ private:
     }
 
     // Out of line: runs for one event in statsSampleInterval(), off the per-event path. Raw
-    // values, before interning - a string no subscription references yet must still count.
+    // values, before interning - a string no subscription references yet must still count (an
+    // id from StringInternTable::idForEvent() carries that string's sample key).
     template <typename EventT>
     [[gnu::noinline]] void recordSampledEvent(const EventT& event) const noexcept {
         std::array<std::optional<std::uint64_t>, kMaxSchemaAttrs> keys{};
@@ -1487,6 +1526,12 @@ private:
         const Value* emplace(std::int64_t internedId) {
             return ::new (static_cast<void*>(slot(count_++))) Value(internedId);
         }
+        // Whether `v` is one of this object's slots (and not a value in the caller's event).
+        bool owns(const Value* v) const noexcept {
+            const auto p = reinterpret_cast<std::uintptr_t>(v);
+            const auto begin = reinterpret_cast<std::uintptr_t>(storage_);
+            return p >= begin && p < begin + sizeof storage_;
+        }
 
     private:
         Value* slot(std::size_t i) { return reinterpret_cast<Value*>(storage_ + i * sizeof(Value)); }
@@ -1570,15 +1615,26 @@ private:
             if (dimPtr == nullptr) continue; // outside the schema - ignore, not an error
             const DimensionIndex& dim = *dimPtr;
             if (dim.schema.type == ValueType::kString) {
-                // A repeated attribute overwrites its dimension's slot (last occurrence wins), so
-                // at most one slot per dimension is ever constructed. For a string dimension the
-                // slot always comes from internedVals, never from the caller's event.
+                // An int64 is an id the caller already looked up (StringInternTable::
+                // idForEvent()), used as it is; a string is looked up here. A repeated attribute
+                // overwrites its dimension's slot (last occurrence wins); a slot in internedVals
+                // is overwritten in place, never re-emplaced, so at most one is ever constructed
+                // per dimension - and the caller's own event is never written to.
+                const Value*& slot = indexed[dim.index];
+                if (const auto* given = std::get_if<std::int64_t>(&pair.val)) {
+                    if (slot != nullptr && internedVals.owns(slot)) {
+                        *const_cast<Value*>(slot) = Value(*given);
+                    } else {
+                        slot = &pair.val;
+                    }
+                    continue;
+                }
                 const std::int64_t id =
                     dim.schema.stringIntern->lookupForSearch(std::get<std::string>(pair.val));
-                if (indexed[dim.index] != nullptr) {
-                    *const_cast<Value*>(indexed[dim.index]) = Value(id);
+                if (slot != nullptr && internedVals.owns(slot)) {
+                    *const_cast<Value*>(slot) = Value(id);
                 } else {
-                    indexed[dim.index] = internedVals.emplace(id);
+                    slot = internedVals.emplace(id);
                 }
             } else {
                 indexed[dim.index] = &pair.val;
